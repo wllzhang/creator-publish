@@ -1,16 +1,70 @@
 ---
 name: creator-publish
 description: >-
-  Generic multi-platform creator publishing. Pass profileId + platform + explicit
-  field values or absolute file paths (no content directories). Match capabilities,
-  run draft or submit adapters. No account roster; no content authoring.
+  Unified multi-platform creator research and publishing skill. Part A (reach/cli.mjs):
+  strictly read-only research across Web (Oracle SearXNG + DuckDuckGo + direct/Jina),
+  GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, and
+  Xueqiu using public-first backends or local Ego Lite sessions. Part B (runtime/run.mjs):
+  draft-first multi-platform publishing with explicit profileId + platform + field values
+  or absolute file paths (no content directories, no account roster, no content authoring).
 ---
 
 # creator-publish
 
+One unified skill with two strictly separated pipelines:
+- **Part A (`node reach/cli.mjs ...`)**: Strictly read-only research & retrieval. Never mutates state.
+- **Part B (`node runtime/run.mjs ...`)**: Draft-first multi-platform publishing. No content directories; every input is a parameter value or an absolute file path.
+
+No cross-machine bridge is used. Nodes run natively:
+- **Desktop with local Ego Lite (`zwl-pc-1`)**: Supports both public-first and authenticated Ego channels for research and publishing.
+- **Headless Linux nodes (`oracle`, `muse`)**: Run public research channels (including Oracle SearXNG) and API-based `wechat_mp` directly. For Ego-only research or browser publishing, delegate to `zwl-pc-1` via T3 Code (`delegate_task`).
+
+---
+
+## Part A: Strictly Read-Only Research (`reach/`)
+
+**Read-only guarantee:** Never post, comment, like, follow, edit drafts, export cookies, or bypass login/CAPTCHA gates.
+
+### Commands
+
+```bash
+# Auto-route by URL
+node reach/cli.mjs read "<url>" [--profile-id "<id>"] [--compact]
+
+# Explicit channel + action
+node reach/cli.mjs <channel> <action> [args...] [--limit 10] [--profile-id "<id>"] [--via <backend>] [--timeout 60] [--compact]
+
+# Discovery, configuration & diagnostics
+node reach/cli.mjs channels
+node reach/cli.mjs profiles
+node reach/cli.mjs config show
+node reach/cli.mjs config set default_profile "<profileId>"
+node reach/cli.mjs config set-channel <channel> "<profileId>"
+node reach/cli.mjs doctor
+node reach/cli.mjs check [channel]
+```
+
+### Routing & Search Backends
+
+1. **Oracle SearXNG (`web search`)**: Uses `http://100.126.182.29:40032/search?format=json` by default (overridable via `SEARXNG_URL` env or `config set searxng_url ...`; set `SEARXNG_URL=off` to disable) for zero-rate-limit public search, falling back to DuckDuckGo HTML and local Ego.
+2. **Public-first channels**: `web`, `github`, `v2ex`, `youtube`, `bilibili` (`hot`/`read`/`search`), `wechat` (direct article), and `reddit` try zero-browser public endpoints first and work directly on both desktop and headless Linux nodes.
+3. **Local Ego authenticated channels**: `xiaohongshu`, `x`, `zhihu`, `douyin`, `xueqiu`, `bilibili` (`subtitle`/`comments`), and JS-rendered `web`/`wechat` run inside an isolated, short-lived Agent `TaskSpace` under local `ego-browser` and close cleanly in `finally` without touching user tabs.
+4. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a clear hint to delegate to `zwl-pc-1` via T3 Code. Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
+5. **Profile precedence**: `--profile-id` > `channel_profiles[channel]` > `default_profile` (in `~/.ego-reach/config.json`) > Ego default.
+
+### Research Safety Rules
+
+- **Circuit breakers on `FINAL_CODES`** (`NEED_LOGIN`, `NEED_LOCAL_EGO`, `PLATFORM_BLOCKED`, `RATE_LIMITED`, `BUSY`, `NOT_FOUND`, `BAD_INPUT`): Stop immediately and report the structured `error.hint`. Never loop-retry, never swap profiles automatically, and never attempt CAPTCHA/slider bypass.
+- **Throttling**: Local Ego concurrency is bounded (`<= 2` per site, `<= 4` total, `>= 10s` between searches on the same site); `RATE_LIMITED` enforces a 1-hour channel cooldown.
+- **Hygiene**: Runtime config/state/locks live in `~/.ego-reach/`; never write temp files inside the skill directory.
+
+---
+
+## Part B: Draft-First Multi-Platform Publishing (`runtime/`)
+
 **No content directories.** Every input is a parameter value or an absolute file path.
 
-## Call shape
+### Call shape
 
 ```text
 node runtime/run.mjs --platform <id> [profileId + platform fields] [mode?]
@@ -18,50 +72,52 @@ node runtime/run.mjs --platform <id> [profileId + platform fields] [mode?]
 
 | Common | Meaning |
 |---|---|
-| `profileId` | Ego profile id (required for browser platforms; unused for `wechat_mp`) |
-| `platform` | see `platforms/` |
+| `profileId` | Ego profile id (required for browser platforms; optional for `wechat_mp` original-declaration step) |
+| `platform` | see [`platforms/`](platforms/) |
 | `mode` | `draft` = stop before final publish; `submit` = confirm. Omit → platform `default_mode` |
-| `hotspot` / `activity` / `no-auto-hotspot` | Social platforms auto-associate platform hotspot/trending suggestions/activities by default from `topics` + `title`; pass `--hotspot`/`--activity` to override or `--no-auto-hotspot` to disable |
-| `ai-generated` | Social platforms (`douyin` / `xiaohongshu` / `weixin_channels` / `bilibili`): pass `--ai-generated` to auto-select the platform's "AI-generated / AI-synthesized content" disclosure (default `false`); `kdp_ebook` uses `yes` \| `no` |
+| `hotspot` / `activity` / `no-auto-hotspot` | Social platforms auto-associate platform hotspot/trending suggestions/activities from `topics` + `title`; pass `--hotspot`/`--activity` to override or `--no-auto-hotspot` to disable |
+| `ai-generated` | Social platforms (`douyin` / `xiaohongshu` / `weixin_channels` / `bilibili`): pass `--ai-generated` to select AI-content disclosure (default `false`); `kdp_ebook` uses `yes` \| `no` |
 | `shot-dir` | Optional directory for before/after draft proof screenshots |
-| `keep-open` | Optional flag (`--keep-open`) to retain the browser tab after finishing instead of closing the Ego taskSpace |
+| `keep-open` | Optional flag (`--keep-open`) to retain the browser tab instead of closing the Ego `taskSpace` |
 
 Fields per platform: [`platforms/`](platforms/). Summary:
 
 | platform | fields |
 |---|---|
-| douyin | `video`, `title`, optional `topics`, `cover`, `body`, `ai-generated` |
-| bilibili | `video`, `title`, optional `topics`, `cover`, `body`, `partition`, `ai-generated` |
-| weixin_channels | `video`, `title`, optional `topics`, `cover`, `body`, `ai-generated` |
-| xiaohongshu | `images` (file list) OR `video` (+ optional `cover`), `title`, optional `body`/`body-file`, `topics`, `ai-generated` |
-| x | `body`/`body-file` or `title`, optional `images` (≤4) OR `video`, `topics` (`draft` only) |
-| youtube | `video`, `title`, optional `body`/`body-file`, `topics`, `cover`, `ai-generated` (`draft` only) |
-| wechat_mp | `api-env`, `title`, `html`/`html-file`, `cover`, optional `body-images`, `profile-id`（用于 API 入库后经 Ego 自动声明原创并复核开启留言）, `no-original`, `no-comment`, `only-fans-comment`; 默认 `need_open_comment=1` 开启留言; egress 从 `--egress` / env / api-env（含已有 `WECHAT_MP_EGRESS_IP`）解析，不走 VPN |
-| fanqie_short | `title`, `body`/`body-file`, optional `cover`, `category`, `trial` (default `75`) |
-| ximalaya_audio | `album-id`, `title`, `mp3`, `intro`/`intro-file`, optional `cover`,`lrc`,`result-file` |
-| kdp_ebook | `epub`, `cover`, `title`, optional metadata flags, `ai-generated`, `result-file` |
-| gmail | `to`, `subject`, `body`/`body-file`, optional `attachments`, `account-index`, `result-file` (default `draft`) |
+| `douyin` | `video`, `title`, optional `topics`, `cover`, `body`, `ai-generated` |
+| `bilibili` | `video`, `title`, optional `topics`, `cover`, `body`, `partition`, `ai-generated` |
+| `weixin_channels` | `video`, `title`, optional `topics`, `cover`, `body`, `ai-generated` |
+| `xiaohongshu` | `images` (file list) OR `video` (+ optional `cover`), `title`, optional `body`/`body-file`, `topics`, `ai-generated` |
+| `x` | `body`/`body-file` or `title`, optional `images` (≤4) OR `video`, `topics` (`draft` only) |
+| `youtube` | `video`, `title`, optional `body`/`body-file`, `topics`, `cover`, `ai-generated` (`draft` only) |
+| `wechat_mp` | `api-env`, `title`, `html`/`html-file`, `cover`, optional `body-images`, `profile-id` (optional Ego original declaration & comment check), `no-original`, `no-comment`, `only-fans-comment`; default `need_open_comment=1`; egress resolves via `--egress` / env / `api-env` (`WECHAT_MP_EGRESS_IP`), bypassing VPN |
+| `fanqie_short` | `title`, `body`/`body-file`, optional `cover`, `category`, `trial` (default `75`) |
+| `ximalaya_audio` | `album-id`, `title`, `mp3`, `intro`/`intro-file`, optional `cover`, `lrc`, `result-file` |
+| `kdp_ebook` | `epub`, `cover`, `title`, optional metadata flags, `ai-generated`, `result-file` |
+| `gmail` | `to`, `subject`, `body`/`body-file`, optional `attachments`, `account-index`, `result-file` (default `draft`) |
+
+### Publishing Flow
+
+1. Collect `platform` + explicit fields/files (+ `profileId` when Ego)
+2. Run `node runtime/run.mjs --platform <id> ...` (on headless nodes, only `wechat_mp` runs locally; delegate browser platforms to `zwl-pc-1` via T3 Code)
+3. Report structured result (platform / mode / status / paths)
+
+---
 
 ## Layout
 
 | Path | Role |
 |---|---|
-| [`platforms/`](platforms/) | Capability + required inputs per platform |
-| [`runtime/run.mjs`](runtime/run.mjs) | **Unified entry** for all platforms |
-| [`runtime/`](runtime/) | Ego / WeChat adapters (invoked by `run.mjs`) |
+| [`reach/cli.mjs`](reach/cli.mjs) | **Strictly read-only research CLI** (`channels/`, `lib/`, `ego/`, `docs/`, `tests/`) |
+| [`runtime/run.mjs`](runtime/run.mjs) | **Unified publishing entry** for all platforms |
+| [`runtime/`](runtime/) | Ego / WeChat publishing adapters (invoked by `run.mjs`) |
+| [`platforms/`](platforms/) | Publishing capability + required inputs per platform |
 
-## Agent flow
+## Hard Safety Boundaries
 
-1. Collect `platform` + explicit fields/files (+ `profileId` when Ego)  
-2. `node runtime/run.mjs --platform …`  
-3. Note result (platform / mode / status / paths)  
-
-## Hard rules
-
-- Social: do not click final publish unless this-turn explicit authorization and platform allows `submit`
-- Every Ego `taskSpace` must use the given `profileId`
-- Random human pacing between UI actions
-- Media uploads/screenshots: absolute paths only
-- WeChat MP: pass `--ssh-key` (or `WECHAT_MP_SSH_KEY`) when calling Tencent/whitelist SSH egress from Linux/Muse (auto-uses `~/.ssh/id_ed25519_muse` if present)
-- Remote Ego dispatch (from Muse/Linux without Playwright): `node runtime/remote_ego_dispatch.mjs --platform <id> --profile-id "<id>" ...` (dispatches to Windows desktop Ego bridge or enqueues offline under `/home/hatch/work/publish_queue/`)
-- No tokens/cookies in the skill tree
+- **Read vs Write isolation**: `reach/` is strictly read-only and never invokes publishing code; `runtime/` handles publishing only.
+- **Draft-first gate**: Social platforms (`douyin`, `bilibili`, `weixin_channels`, `xiaohongshu`, `x`, `youtube`, `wechat_mp`, `gmail`) default to `draft`. Never click final publish unless explicitly authorized in this turn and the platform allows `submit`.
+- **Profile integrity**: Every Ego `taskSpace` must use the explicitly passed `profileId` with human-like random pacing between UI actions.
+- **Absolute paths**: Media uploads and proof screenshots accept absolute paths only.
+- **WeChat MP egress**: Pass `--ssh-key` (or `WECHAT_MP_SSH_KEY`) when using Tencent whitelist SSH egress from Linux/Muse (auto-uses `~/.ssh/id_ed25519_muse` if present).
+- **Zero secrets in tree**: Never commit tokens, cookies, or `.env` files into the skill tree.

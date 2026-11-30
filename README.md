@@ -3,9 +3,10 @@
 [中文文档](README.zh-CN.md)
 [![skills.sh installs](https://skills.sh/b/wllzhang/creator-publish)](https://skills.sh/wllzhang/creator-publish)
 
-Generic multi-platform creator publishing skill for AI agents.
+Unified multi-platform creator **research** (strictly read-only via `reach/`) and **publishing** (draft-first via `runtime/`) skill for AI agents.
 
-Pass `profileId` + `platform` + explicit field values or absolute file paths. No content directories, no account roster, no content authoring.
+- **Part A (`node reach/cli.mjs`)**: Strictly read-only research across 12 channels (Web with Oracle SearXNG + DuckDuckGo + Jina, GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, Xueqiu).
+- **Part B (`node runtime/run.mjs`)**: Draft-first multi-platform publishing. Pass `profileId` + `platform` + explicit field values or absolute file paths. No content directories, no account roster, no content authoring.
 
 ## Install
 
@@ -13,14 +14,28 @@ Pass `profileId` + `platform` + explicit field values or absolute file paths. No
 npx skills add wllzhang/creator-publish
 ```
 
-Or with [Skills Manager](https://github.com/):
+Or with Skills Manager:
 
 ```bash
 skills-manager-cli skills install wllzhang/creator-publish
-skills-manager-cli skills deploy creator-publish --agent cursor
+skills-manager-cli skills deploy creator-publish --agent antigravity
 ```
 
-## Unified entry
+## Part A: Read-Only Research (`reach/cli.mjs`)
+
+```bash
+node reach/cli.mjs channels
+node reach/cli.mjs doctor
+node reach/cli.mjs web search "tailscale magicdns" --limit 3
+node reach/cli.mjs read "https://github.com/octocat/Hello-World"
+node reach/cli.mjs xiaohongshu search "Agent workflow" --limit 10 --profile-id "Profile 2"
+```
+
+- **Oracle SearXNG**: `web search` defaults to `http://100.126.182.29:40032/search?format=json` (overridable via `SEARXNG_URL` env or `SEARXNG_URL=off` to disable), falling back to DuckDuckGo HTML and local Ego.
+- **Headless Linux nodes**: Public channels work natively; Ego-only channels return structured error code `NEED_LOCAL_EGO` with a hint to delegate to `zwl-pc-1` via T3 Code (`delegate_task`).
+- See [`reach/docs/channels.md`](reach/docs/channels.md) for the full channel matrix.
+
+## Part B: Unified Publishing Entry (`runtime/run.mjs`)
 
 ```bash
 node runtime/run.mjs --platform <id> ...
@@ -31,7 +46,9 @@ node runtime/run.mjs --platform <id> ...
 | `douyin` | Ego browser | draft | `node runtime/run.mjs --platform douyin --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "Title" --topics "a,b"` |
 | `bilibili` | Ego browser | draft | `node runtime/run.mjs --platform bilibili --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "Title" --topics "a,b"` |
 | `weixin_channels` | Ego browser | draft | `node runtime/run.mjs --platform weixin_channels --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "Short title" --body "Caption"` |
-| `xiaohongshu` | Ego browser | draft | `node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --images "C:\a.jpg,C:\b.jpg" --title "Title" --body "Caption"` (or `--video "C:\abs\v.mp4" --cover "C:\abs\c.png" --ai-generated`) |
+| `xiaohongshu` | Ego browser | draft | `node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --images "C:\a.jpg,C:\b.jpg" --title "Title" --body "Caption"` |
+| `x` | Ego browser | draft | `node runtime/run.mjs --platform x --profile-id "Profile 2" --body "Post text" --images "C:\a.png" --topics "AI,Dev"` |
+| `youtube` | Ego browser | draft | `node runtime/run.mjs --platform youtube --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "Title" --body "Desc"` |
 | `fanqie_short` | Ego browser | submit (omit `--submit` for draft) | `node runtime/run.mjs --platform fanqie_short --profile-id "Profile 2" --title "Book" --body-file "C:\abs\body.md" --cover "C:\abs\cover.png"` |
 | `ximalaya_audio` | Ego browser | submit (omit `--submit` for draft) | `node runtime/run.mjs --platform ximalaya_audio --profile-id "Profile 2" --album-id "123" --title "Title" --mp3 "C:\abs\a.mp3" --intro-file "C:\abs\intro.txt"` |
 | `kdp_ebook` | Ego browser | submit (omit `--submit` for draft) | `node runtime/run.mjs --platform kdp_ebook --profile-id "Profile 2" --epub "C:\abs\book.epub" --cover "C:\abs\cover.jpg" --title "Title"` |
@@ -42,15 +59,21 @@ See [`platforms/`](platforms/) for required fields and [`runtime/README.md`](run
 
 ## Requirements
 
-- Node.js 18+ (WeChat remote egress also needs `node` on the whitelist host)
-- [Ego Lite](https://ego) / `ego-browser` for browser platforms (on Linux/Muse, dispatch to Windows desktop Ego via `node runtime/remote_ego_dispatch.mjs` without Playwright)
+- Node.js 20+ (zero external npm dependencies; WeChat remote egress also needs `node` on the whitelist host)
+- Local `ego-browser` (Ego Lite) for browser-based publishing and authenticated research channels (on headless Linux nodes, run public research and `wechat_mp` locally, or delegate browser tasks to `zwl-pc-1` via T3 Code)
 - WeChat MP: `api-env` with `WECHAT_MP_APPID` / `WECHAT_MP_APPSECRET`; optional SSH egress when IP allowlist is used (`WECHAT_MP_EGRESS` / `WECHAT_MP_EGRESS_SSH` / `--ssh-key`)
+
+## Tests
+
+```bash
+npm test
+```
 
 ## Hard rules
 
+- `reach/` is strictly read-only — never mutates remote state or bypasses login/CAPTCHA gates
 - Do not click final publish unless explicitly authorized for this turn and the platform allows `submit`
-- Browser `taskSpace` must use the given `profileId`
-- Human-like random pacing between UI actions
+- Browser `taskSpace` must use the given `profileId` with human-like random pacing
 - Absolute paths only for media
 - Never commit tokens or cookies into the skill tree
 

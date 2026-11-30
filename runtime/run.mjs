@@ -68,7 +68,26 @@ function runNode(scriptAbs, args, { env, timeoutMs } = {}) {
   return r.status ?? 1;
 }
 
-const args = parseArgs();
+function printHelp() {
+  console.log(`Usage:
+  node runtime/run.mjs --platform <id> [platform fields...] [--mode draft|submit] [--submit] [--shot-dir <dir>] [--keep-open]
+
+Supported platforms:
+  Social (Ego, draft-first):  ${Object.keys(SOCIAL).join(', ')}
+  Novel  (Ego):               ${Object.keys(NOVEL).join(', ')}
+  Email  (Ego, draft-first):  ${Object.keys(EMAIL).join(', ')}
+  WeChat (API + optional Ego): wechat_mp
+
+See platforms/<id>.md for required fields, or run:
+  node reach/cli.mjs --help   (strictly read-only research CLI)`);
+}
+
+const rawArgv = process.argv.slice(2);
+const args = parseArgs(rawArgv);
+if (args.help || rawArgv.includes('-h') || rawArgv.length === 0) {
+  printHelp();
+  process.exit(0);
+}
 const platform = need(args, 'platform');
 if (!ALL.has(platform)) {
   console.error('unknown --platform', platform);

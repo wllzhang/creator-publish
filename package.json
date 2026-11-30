@@ -1,0 +1,27 @@
+{
+  "name": "creator-publish",
+  "version": "1.0.0",
+  "description": "Unified multi-platform creator research (strictly read-only via reach/) and draft-first publishing (via runtime/) CLI & Agent Skill.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "creator-publish": "./runtime/run.mjs",
+    "creator-reach": "./reach/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs reach/tests/*.test.mjs",
+    "test:publish": "node --test tests/*.test.mjs",
+    "test:reach": "node --test reach/tests/*.test.mjs"
+  },
+  "keywords": [
+    "ai-agent",
+    "skill",
+    "creator-publish",
+    "ego-browser",
+    "research",
+    "publishing"
+  ]
+}

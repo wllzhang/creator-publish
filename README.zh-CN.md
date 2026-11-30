@@ -3,9 +3,10 @@
 [English](README.md)
 [![skills.sh 安装次数](https://skills.sh/b/wllzhang/creator-publish)](https://skills.sh/wllzhang/creator-publish)
 
-面向 AI Agent 的通用多平台创作者发布技能。
+面向 AI Agent 的一体化多平台**只读资料检索（`reach/`）**与**草稿优先内容发布（`runtime/`）**技能。
 
-传入 `profileId` + `platform` + 明确字段值或绝对文件路径即可。不管理内容目录、不维护账号表、不负责内容创作。
+- **Part A（`node reach/cli.mjs`）**：严格只读的多平台资料检索，覆盖 12 个渠道（Web 接入 Oracle SearXNG + DuckDuckGo + 直连/Jina、GitHub、YouTube、Bilibili、V2EX、Reddit、微信文章、小红书、X、知乎、抖音、雪球）。
+- **Part B（`node runtime/run.mjs`）**：草稿优先多平台创作者发布。传入 `profileId` + `platform` + 明确字段值或绝对文件路径即可；不管理内容目录、不维护账号表、不负责内容创作。
 
 ## 安装
 
@@ -17,10 +18,24 @@ npx skills add wllzhang/creator-publish
 
 ```bash
 skills-manager-cli skills install wllzhang/creator-publish
-skills-manager-cli skills deploy creator-publish --agent cursor
+skills-manager-cli skills deploy creator-publish --agent antigravity
 ```
 
-## 统一入口
+## Part A：严格只读资料检索（`reach/cli.mjs`）
+
+```bash
+node reach/cli.mjs channels
+node reach/cli.mjs doctor
+node reach/cli.mjs web search "tailscale magicdns" --limit 3
+node reach/cli.mjs read "https://github.com/octocat/Hello-World"
+node reach/cli.mjs xiaohongshu search "Agent 工作流" --limit 10 --profile-id "Profile 2"
+```
+
+- **Oracle SearXNG**：`web search` 默认使用 `http://100.126.182.29:40032/search?format=json`（可通过 `SEARXNG_URL` 环境变量覆盖，设 `SEARXNG_URL=off` 可禁用），零限流检索并自动降级 DuckDuckGo / 本地 Ego。
+- **无头 Linux 节点（`oracle` / `muse`）**：公开渠道直接本地运行；仅支持本地 Ego 登录态的渠道返回结构化错误码 `NEED_LOCAL_EGO`，提示经 T3 Code `delegate_task` 派发至 `zwl-pc-1` 执行。
+- 详细渠道能力矩阵见 [`reach/docs/channels.md`](reach/docs/channels.md)。
+
+## Part B：统一发布入口（`runtime/run.mjs`）
 
 ```bash
 node runtime/run.mjs --platform <id> ...
@@ -31,7 +46,9 @@ node runtime/run.mjs --platform <id> ...
 | `douyin` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform douyin --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "标题" --topics "a,b"` |
 | `bilibili` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform bilibili --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "标题" --topics "a,b"` |
 | `weixin_channels` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform weixin_channels --profile-id "Profile 2" --video "C:\abs\视频.mp4" --title "短标题" --body "描述"` |
-| `xiaohongshu` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --images "C:\a.jpg,C:\b.jpg" --title "标题" --body "文案"`（或 `--video "C:\abs\v.mp4" --cover "C:\abs\c.png" --ai-generated`） |
+| `xiaohongshu` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --images "C:\a.jpg,C:\b.jpg" --title "标题" --body "文案"` |
+| `x` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform x --profile-id "Profile 2" --body "Post text" --images "C:\a.png" --topics "AI,Dev"` |
+| `youtube` | Ego 浏览器 | draft（草稿） | `node runtime/run.mjs --platform youtube --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "标题" --body "描述"` |
 | `fanqie_short` | Ego 浏览器 | submit（省略 `--submit` 则为草稿） | `node runtime/run.mjs --platform fanqie_short --profile-id "Profile 2" --title "书名" --body-file "C:\abs\body.md" --cover "C:\abs\cover.png"` |
 | `ximalaya_audio` | Ego 浏览器 | submit（省略 `--submit` 则为草稿） | `node runtime/run.mjs --platform ximalaya_audio --profile-id "Profile 2" --album-id "123" --title "标题" --mp3 "C:\abs\a.mp3" --intro-file "C:\abs\intro.txt"` |
 | `kdp_ebook` | Ego 浏览器 | submit（省略 `--submit` 则为草稿） | `node runtime/run.mjs --platform kdp_ebook --profile-id "Profile 2" --epub "C:\abs\book.epub" --cover "C:\abs\cover.jpg" --title "Title"` |
@@ -42,15 +59,21 @@ node runtime/run.mjs --platform <id> ...
 
 ## 环境要求
 
-- Node.js 18+（微信公众号走白名单主机时，远端也需要 `node`）
-- [Ego Lite](https://ego) / `ego-browser`（浏览器类平台；在 Linux/Muse 侧严禁装 Playwright，可通过 `node runtime/remote_ego_dispatch.mjs` 派发本机 Ego 或离线入队）
+- Node.js 20+（零外部 npm 依赖；微信公众号走白名单主机时，远端也需要 `node`）
+- 本机 `ego-browser`（Ego Lite）用于浏览器类发布与登录态检索（无头 Linux 节点可直接运行公开检索与 `wechat_mp`，浏览器类任务经 T3 Code 派发至 `zwl-pc-1`）
 - 微信公众号：`api-env` 中配置 `WECHAT_MP_APPID` / `WECHAT_MP_APPSECRET`；IP 白名单场景可选用 SSH egress（`WECHAT_MP_EGRESS` / `WECHAT_MP_EGRESS_SSH` / `--ssh-key`）
+
+## 测试
+
+```bash
+npm test
+```
 
 ## 硬性规则
 
+- `reach/` 严格只读，绝不执行发帖/点赞/评论，绝不绕过登录或验证码
 - 未经本轮明确授权、且平台未允许 `submit` 时，不得点击最终发布
-- 浏览器 `taskSpace` 必须使用给定的 `profileId`
-- UI 操作之间使用拟人随机停顿
+- 浏览器 `taskSpace` 必须使用给定的 `profileId`，UI 操作之间使用拟人随机停顿
 - 媒体文件只接受绝对路径
 - 不要把 token / cookie 写进 skill 树
 
