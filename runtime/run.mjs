@@ -2,7 +2,12 @@
 /**
  * Unified creator-publish entry.
  *
- *   node runtime/run.mjs --platform <id> [platform fields...] [--hotspot <kw>] [--activity <kw>] [--no-auto-hotspot] [--shot-dir <dir>]
+ *   node runtime/run.mjs --platform <id> [platform fields...] [--mode ready|draft|submit]
+ *     [--space-name <name>] [--space-id <id>] [--human-preset default|careful]
+ *     [--allow-fingerprint-risk] [--result-file <path>] [--shot-dir <dir>] [--keep-open]
+ *
+ * Fingerprint self-audit:
+ *   node runtime/run.mjs --audit-fingerprint --profile-id "Profile 2" [--online] [--result-file <path>]
  *
  * Routes:
  *   douyin | bilibili | weixin_channels | xiaohongshu | x | youtube  → write_job + Ego social
@@ -10,6 +15,7 @@
  *   gmail                                              → email/gmail_publish.mjs
  *   wechat_mp                                          → wechat/wechat_mp_draft.mjs
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -40,7 +46,6 @@ const EMAIL = {
 const ALL = new Set([...Object.keys(SOCIAL), ...Object.keys(NOVEL), ...Object.keys(EMAIL), 'wechat_mp']);
 
 function forwardArgv(argv = process.argv.slice(2)) {
-  // Drop --platform <value> so child CLIs that don't expect it stay clean.
   const out = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -70,10 +75,20 @@ function runNode(scriptAbs, args, { env, timeoutMs } = {}) {
 
 function printHelp() {
   console.log(`Usage:
-  node runtime/run.mjs --platform <id> [platform fields...] [--mode draft|submit] [--submit] [--shot-dir <dir>] [--keep-open]
+  node runtime/run.mjs --platform <id> [platform fields...] [--mode ready|draft|submit]
+    [--space-name <name>] [--space-id <id>] [--human-preset default|careful]
+    [--allow-fingerprint-risk] [--result-file <path>] [--shot-dir <dir>] [--keep-open]
+
+  node runtime/run.mjs --audit-fingerprint --profile-id "<id>" [--online] [--result-file <path>]
+
+Modes (social & wechat_mp):
+  ready (default):  Platforms with a draft box save draft FIRST then reopen the draft edit tab and keep it open;
+                    platforms without a multi-draft box (douyin) stay directly on the filled publish tab.
+  draft:            Save draft / stash and close tab (unless --keep-open).
+  submit:           Confirm final publish (blocked on draft/ready-only platforms and wanwu assemble.mjs).
 
 Supported platforms:
-  Social (Ego, draft-first):  ${Object.keys(SOCIAL).join(', ')}
+  Social (Ego, ready-first):  ${Object.keys(SOCIAL).join(', ')}
   Novel  (Ego):               ${Object.keys(NOVEL).join(', ')}
   Email  (Ego, draft-first):  ${Object.keys(EMAIL).join(', ')}
   WeChat (API + optional Ego): wechat_mp
@@ -88,6 +103,33 @@ if (args.help || rawArgv.includes('-h') || rawArgv.length === 0) {
   printHelp();
   process.exit(0);
 }
+
+if (args['audit-fingerprint'] === true || args['audit-fingerprint'] === 'true') {
+  const profileId = String(args['profile-id'] || 'Profile 2').trim();
+  const auditJob = path.resolve(args.out || tmpJoin(`creator-publish-audit-${Date.now().toString(16)}.json`));
+  const payload = {
+    platform: 'audit',
+    mode: args.online ? 'audit_online' : 'audit_local',
+    profileId,
+    online: args.online === true || args.online === 'true',
+    humanPreset: String(args['human-preset'] || 'default').trim().toLowerCase(),
+    keepOpen: args['keep-open'] === true || args['keep-open'] === 'true',
+    resultFile: args['result-file'] ? path.resolve(String(args['result-file'])).replace(/\\/g, '/') : null,
+  };
+  fs.mkdirSync(path.dirname(auditJob), { recursive: true });
+  fs.writeFileSync(auditJob, JSON.stringify(payload, null, 2), 'utf8');
+  const code = runEgoMjs(path.join(HERE, 'audit_fingerprint.mjs'), {
+    timeoutMs: 300_000,
+    env: { CREATOR_PUBLISH_JOB: auditJob },
+  });
+  try {
+    fs.unlinkSync(auditJob);
+  } catch {
+    /* ignore */
+  }
+  process.exit(code);
+}
+
 const platform = need(args, 'platform');
 if (!ALL.has(platform)) {
   console.error('unknown --platform', platform);

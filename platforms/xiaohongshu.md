@@ -4,8 +4,8 @@
 id: xiaohongshu
 capabilities: [image_carousel, video_mp4]
 via: ego
-default_mode: draft
-allowed_modes: [draft, submit]
+default_mode: ready
+allowed_modes: [ready, draft, submit]
 ```
 
 ## inputs
@@ -15,7 +15,8 @@ allowed_modes: [draft, submit]
 | profileId | yes | ego profile |
 | images | conditional | comma-separated absolute image paths（图文模式必填） |
 | video | conditional | absolute path to mp4（视频模式必填；与 `images` 二选一） |
-| cover | no | absolute path to custom cover image（视频模式下悬停封面缩略图进入「编辑封面」弹窗上传） |
+| cover | no | absolute path to custom cover image（视频模式进入「编辑封面」弹窗上传；图文模式若未位于首图则自动前置为第 1 张封面图） |
+| cover-crop | no | 图文封面微调裁剪比例（如 `3:4` / `1:1` / `4:3`；悬停首图点 `button.edit-btn` →「裁剪」→ 选比例 →「完成」） |
 | title | yes | string（先完整写入并结合平台计数器做中英加权长度保护，不粗暴截断末尾字符） |
 | body / body-file | no | caption HTML/text value or file（纯文本保留段落/`<br>`） |
 | topics / tags | no | comma-separated；点「话题」+ 键入词条 → 优先鼠标点击 `.tippy-content` 实时热词推荐（未匹配时敲 `Space` 兜底），生成可点击蓝色 `<a class="tiptap-topic">` |

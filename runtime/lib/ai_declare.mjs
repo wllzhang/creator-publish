@@ -1,69 +1,81 @@
-import { humanPause, humanMouseClick } from './pace.mjs';
+/**
+ * AI-generated content disclosures across Douyin, Xiaohongshu, WeChat Channels, and Bilibili.
+ * Uses HumanSession (physical wheel + curved mouse click, isTrusted=true). Any extreme fallback
+ * into shadow/custom DOM click is explicitly recorded via TelemetryReporter.
+ */
+import { getHumanSession } from './human_ego.mjs';
 import { evalAllRoots } from './ego_dom.mjs';
+
+function sessionFor(page, tag, human) {
+  return human || getHumanSession(page, { tag });
+}
 
 /**
  * 抖音：在「自主声明」行选择「内容由AI生成」并点击弹窗确定。
  */
-export async function declareDouyinAiGenerated(page) {
+export async function declareDouyinAiGenerated(page, { human = null } = {}) {
+  const h = sessionFor(page, 'dy', human);
+
   const hasDeclRow = await page.evaluate(() =>
     Array.from(document.querySelectorAll('div, span, label')).some(
       (el) => el.childElementCount <= 1 && /^自主声明$/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
     ),
   );
   if (!hasDeclRow) {
-    const expanded = await page.evaluate(() => {
-      const btn = Array.from(document.querySelectorAll('div, span, button')).find((el) => {
-        const t = (el.innerText || '').replace(/\s+/g, '').trim();
-        return el.childElementCount <= 1 && el.offsetWidth > 0 && /^(扩展信息|展开扩展信息|展开更多)$/.test(t);
+    const getExpandBox = () =>
+      page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll('div, span, button')).find((el) => {
+          const t = (el.innerText || '').replace(/\s+/g, '').trim();
+          return el.childElementCount <= 1 && el.offsetWidth > 0 && /^(扩展信息|展开扩展信息|展开更多)$/.test(t);
+        });
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
       });
-      if (btn) {
-        btn.scrollIntoView({ block: 'center' });
-        btn.click();
-        return true;
-      }
-      return false;
-    });
-    if (expanded) await humanPause(600, 1000, '展开扩展信息', 'dy');
+    const exp = await h.clickWithScroll(getExpandBox, { kind: 'button', step: 'dy_expand_info_for_ai' });
+    if (exp.ok) await h.pause(600, 1000, '展开扩展信息');
   }
 
-  const trigger = await page.evaluate(() => {
-    const lbl = Array.from(document.querySelectorAll('div, span, label')).find(
-      (el) => el.childElementCount <= 1 && /^自主声明$/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
-    );
-    const section = lbl?.closest('section') || lbl?.parentElement?.parentElement;
-    const box =
-      section?.querySelector('[class*="selectBox"], [class*="selectText"], .semi-select, [role="combobox"], button') ||
-      Array.from(document.querySelectorAll('div, span, button')).find((el) => {
-        const t = (el.innerText || '').replace(/\s+/g, '').trim();
-        return el.offsetWidth > 0 && /^(请选择自主声明|添加声明|选择声明|请添加声明|内容由AI生成)$/.test(t);
-      });
-    if (!box) return { found: false };
-    box.scrollIntoView({ block: 'center' });
-    const txt = (section?.innerText || box.innerText || '').replace(/\s+/g, ' ').trim();
-    const r = box.getBoundingClientRect();
-    return {
-      found: true,
-      already: /内容由AI生成/.test(txt),
-      text: txt,
-      x: r.left + r.width / 2,
-      y: r.top + r.height / 2,
-    };
-  });
+  const readDeclTrigger = () =>
+    page.evaluate(() => {
+      const lbl = Array.from(document.querySelectorAll('div, span, label')).find(
+        (el) => el.childElementCount <= 1 && /^自主声明$/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
+      );
+      const section = lbl?.closest('section') || lbl?.parentElement?.parentElement;
+      const box =
+        section?.querySelector('[class*="selectBox"], [class*="selectText"], .semi-select, [role="combobox"], button') ||
+        Array.from(document.querySelectorAll('div, span, button')).find((el) => {
+          const t = (el.innerText || '').replace(/\s+/g, '').trim();
+          return el.offsetWidth > 0 && /^(请选择自主声明|添加声明|选择声明|请添加声明|内容由AI生成)$/.test(t);
+        });
+      if (!box) return null;
+      const txt = (section?.innerText || box.innerText || '').replace(/\s+/g, ' ').trim();
+      const r = box.getBoundingClientRect();
+      return {
+        already: /内容由AI生成/.test(txt),
+        text: txt,
+        x: r.left,
+        y: r.top,
+        width: r.width,
+        height: r.height,
+      };
+    });
 
-  if (!trigger.found) {
+  const initial = await readDeclTrigger();
+  if (!initial) {
     console.warn('[dy] 自主声明控件未找到');
     return { ok: false, reason: 'trigger not found' };
   }
-  if (trigger.already) {
+  if (initial.already) {
     console.log('DOUYIN_AI_DECLARED');
-    return { ok: true, already: true, text: trigger.text };
+    return { ok: true, already: true, text: initial.text };
   }
 
-  await humanMouseClick(page, trigger.x, trigger.y, { radius: 3, tag: 'dy' });
+  await h.clickWithScroll(readDeclTrigger, { kind: 'button', step: 'dy_open_ai_modal' });
 
   let modalReady = false;
-  for (let i = 0; i < 8; i++) {
-    await new Promise((r) => setTimeout(r, 400));
+  for (let i = 0; i < 10; i++) {
+    await h.pause(300, 450);
     modalReady = await page.evaluate(() =>
       Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).some((m) => {
         const r = m.getBoundingClientRect();
@@ -77,63 +89,50 @@ export async function declareDouyinAiGenerated(page) {
     return { ok: false, reason: 'modal not opened' };
   }
 
-  const radioPicked = await page.evaluate(() => {
-    const modal = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).find((m) =>
-      /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || ''),
-    );
-    if (!modal) return null;
-    const lbl = Array.from(modal.querySelectorAll('label.semi-radio, label, [role="radio"]')).find((el) =>
-      /内容由AI生成/.test(el.innerText || ''),
-    );
-    if (!lbl) return null;
-    lbl.scrollIntoView({ block: 'center' });
-    lbl.click();
-    const r = lbl.getBoundingClientRect();
-    return { text: (lbl.innerText || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  });
-  if (!radioPicked) {
-    console.warn('[dy] 未找到「内容由AI生成」单选项');
-    return { ok: false, reason: 'radio not found' };
-  }
-  await humanPause(600, 1000, '点选内容由AI生成后', 'dy');
-
-  let okInfo = null;
-  for (let i = 0; i < 8; i++) {
-    okInfo = await page.evaluate(() => {
+  const getRadioBox = () =>
+    page.evaluate(() => {
       const modal = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).find((m) =>
         /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || ''),
       );
-      if (!modal) return { open: false };
-      const btn = Array.from(modal.querySelectorAll('button')).find(
-        (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '确定',
+      if (!modal) return null;
+      const lbl = Array.from(modal.querySelectorAll('label.semi-radio, label, [role="radio"]')).find((el) =>
+        /内容由AI生成/.test(el.innerText || ''),
       );
-      if (!btn) return { open: true, found: false };
-      const disabled = !!btn.disabled || (btn.className || '').includes('disabled');
-      const r = btn.getBoundingClientRect();
-      if (!disabled) btn.click();
-      return { open: true, found: true, disabled, x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      if (!lbl) return null;
+      const r = lbl.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
     });
-    if (!okInfo.open || (okInfo.found && !okInfo.disabled)) break;
-    await new Promise((r) => setTimeout(r, 300));
-  }
 
-  await humanPause(600, 1000);
-  const stillOpenBtn = await page.evaluate(() => {
-    const modal = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).find((m) =>
-      /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || ''),
-    );
-    if (!modal) return null;
-    const btn = Array.from(modal.querySelectorAll('button')).find(
-      (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '确定' && !b.disabled,
-    );
-    if (!btn) return null;
-    const r = btn.getBoundingClientRect();
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  });
-  if (stillOpenBtn) {
-    await humanMouseClick(page, stillOpenBtn.x, stillOpenBtn.y, { radius: 2, tag: 'dy' });
-    await humanPause(800, 1200);
+  const radioClick = await h.clickWithScroll(getRadioBox, { kind: 'button', step: 'dy_select_ai_radio' });
+  if (!radioClick.ok) {
+    console.warn('[dy] 未找到「内容由AI生成」单选项');
+    return { ok: false, reason: 'radio not found' };
   }
+  await h.pause(550, 950, '点选内容由AI生成后');
+
+  const getOkBox = () =>
+    page.evaluate(() => {
+      const modal = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).find((m) =>
+        /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || ''),
+      );
+      if (!modal) return null;
+      const btn = Array.from(modal.querySelectorAll('button')).find(
+        (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '确定' && !b.disabled && !(b.className || '').includes('disabled'),
+      );
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+    });
+
+  for (let i = 0; i < 6; i++) {
+    const okBox = await getOkBox();
+    if (okBox) {
+      await h.clickBox(okBox, { kind: 'button' });
+      break;
+    }
+    await h.pause(280, 420);
+  }
+  await h.pause(700, 1150, '确认AI自主声明后');
 
   const after = await page.evaluate(() => {
     const lbl = Array.from(document.querySelectorAll('div, span, label')).find(
@@ -154,7 +153,9 @@ export async function declareDouyinAiGenerated(page) {
 /**
  * 小红书：在「内容设置 → 添加内容类型声明」中选择「笔记含AI合成内容」。
  */
-export async function declareXhsAiGenerated(page) {
+export async function declareXhsAiGenerated(page, { human = null } = {}) {
+  const h = sessionFor(page, 'xhs', human);
+
   const findSelect = () =>
     page.evaluate(() => {
       const el =
@@ -163,28 +164,33 @@ export async function declareXhsAiGenerated(page) {
           /添加内容类型声明|内容类型声明|笔记含AI合成内容|虚构演绎/.test(d.innerText || ''),
         );
       if (!el) return null;
-      el.scrollIntoView({ block: 'center' });
       const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
       const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
       return {
         text,
         already: /笔记含AI合成内容|AI合成|AI生成/.test(text),
-        x: r.left + r.width / 2,
-        y: r.top + r.height / 2,
+        x: r.left,
+        y: r.top,
+        width: r.width,
+        height: r.height,
       };
     });
 
   let sel = await findSelect();
   if (!sel) {
-    // Expand 内容设置 if collapsed
-    await page.evaluate(() => {
-      const header = Array.from(document.querySelectorAll('div, span, button')).find(
-        (el) => el.childElementCount <= 1 && /^内容设置$/.test((el.innerText || '').trim()) && el.getBoundingClientRect().width > 0,
-      );
-      const expand = header?.parentElement?.querySelector('[class*="expand"], [class*="toggle"], span, div');
-      if (expand && /展开/.test(expand.innerText || '')) expand.click();
-    });
-    await humanPause(500, 800);
+    const getExpandBox = () =>
+      page.evaluate(() => {
+        const header = Array.from(document.querySelectorAll('div, span, button')).find(
+          (el) => el.childElementCount <= 1 && /^内容设置$/.test((el.innerText || '').trim()) && el.getBoundingClientRect().width > 0,
+        );
+        const expand = header?.parentElement?.querySelector('[class*="expand"], [class*="toggle"], span, div');
+        if (!expand || !/展开/.test(expand.innerText || '')) return null;
+        const r = expand.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      });
+    await h.clickWithScroll(getExpandBox, { kind: 'button', step: 'xhs_expand_content_settings' });
+    await h.pause(500, 800);
     sel = await findSelect();
   }
 
@@ -197,48 +203,36 @@ export async function declareXhsAiGenerated(page) {
     return { ok: true, already: true, text: sel.text };
   }
 
-  await humanMouseClick(page, sel.x, sel.y, { radius: 3, tag: 'xhs' });
-  await humanPause(800, 1300, '展开内容类型声明', 'xhs');
+  await h.clickWithScroll(findSelect, { kind: 'button', step: 'xhs_open_ai_select' });
+  await h.pause(750, 1250, '展开内容类型声明');
 
-  const optBox = await page.evaluate(() => {
-    const scope =
-      document.querySelector('.declaration-drop-down') ||
-      Array.from(document.querySelectorAll('.d-popover, .d-dropdown, .d-select-dropdown')).find(
-        (el) => el.getBoundingClientRect().height > 20 && /笔记含AI合成内容/.test(el.innerText || ''),
+  const getOptionBox = () =>
+    page.evaluate(() => {
+      const scope =
+        document.querySelector('.declaration-drop-down') ||
+        Array.from(document.querySelectorAll('.d-popover, .d-dropdown, .d-select-dropdown')).find(
+          (el) => el.getBoundingClientRect().height > 20 && /笔记含AI合成内容/.test(el.innerText || ''),
+        );
+      if (!scope) return null;
+      const candidates = Array.from(scope.querySelectorAll('.d-option-content, .d-option, .d-grid-item, li, div')).filter(
+        (el) => el.getBoundingClientRect().width > 20 && /笔记含AI合成内容|AI合成|AI生成/.test((el.innerText || '').trim()),
       );
-    if (!scope) return null;
-    const candidates = Array.from(scope.querySelectorAll('.d-option-content, .d-option, .d-grid-item, li, div')).filter(
-      (el) => el.getBoundingClientRect().width > 20 && /笔记含AI合成内容|AI合成|AI生成/.test((el.innerText || '').trim()),
-    );
-    candidates.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
-    const hit = candidates[0];
-    if (!hit) return null;
-    const r = hit.getBoundingClientRect();
-    return { text: (hit.innerText || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  });
+      candidates.sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+      const hit = candidates[0];
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return { text: (hit.innerText || '').trim(), x: r.left, y: r.top, width: r.width, height: r.height };
+    });
 
-  if (!optBox) {
+  const optClick = await h.clickWithScroll(getOptionBox, { kind: 'button', step: 'xhs_pick_ai_option' });
+  if (!optClick.ok) {
     console.warn('[xhs] 未找到「笔记含AI合成内容」选项');
-    await page.keyboard.press('Escape');
+    await h.pressKey('Escape');
     return { ok: false, reason: 'option not found' };
   }
+  await h.pause(700, 1100, '选中AI合成声明后');
 
-  await humanMouseClick(page, optBox.x, optBox.y, { radius: 3, tag: 'xhs' });
-  await humanPause(700, 1100, '选中AI合成声明后', 'xhs');
-
-  let after = await findSelect();
-  if (!after?.already) {
-    await page.evaluate(() => {
-      const scope = document.querySelector('.declaration-drop-down');
-      const hit = Array.from(scope?.querySelectorAll('.d-option-content, .d-option, .d-grid-item') || []).find((el) =>
-        /笔记含AI合成内容|AI合成|AI生成/.test((el.innerText || '').trim()),
-      );
-      hit?.click();
-    });
-    await humanPause(700, 1000);
-    after = await findSelect();
-  }
-
+  const after = await findSelect();
   if (after?.already) {
     console.log('XHS_AI_DECLARED', after.text);
     return { ok: true, text: after.text };
@@ -250,80 +244,104 @@ export async function declareXhsAiGenerated(page) {
 /**
  * 微信视频号：在「视频标注」中选择「含AI生成内容」（支持 document / iframe / wujie-app shadowRoot）。
  */
-export async function declareChannelsAiGenerated(page) {
-  const trigger = await evalAllRoots(page, (roots) => {
-    for (const { name, root } of roots) {
-      const row =
-        root.querySelector('.post-with-mark-tag') ||
-        Array.from(root.querySelectorAll('.form-item')).find((el) => /视频标注/.test(el.innerText || ''));
-      const disp = row?.querySelector('.select-display');
-      if (disp) {
-        disp.scrollIntoView({ block: 'center' });
-        const text = (disp.innerText || '').replace(/\s+/g, ' ').trim();
-        const r = disp.getBoundingClientRect();
-        if (!/含AI生成内容/.test(text)) disp.click();
-        return {
-          found: true,
-          root: name,
-          already: /含AI生成内容/.test(text),
-          text,
-          x: r.left + r.width / 2,
-          y: r.top + r.height / 2,
-        };
-      }
-    }
-    return { found: false };
-  });
+export async function declareChannelsAiGenerated(page, { human = null } = {}) {
+  const h = sessionFor(page, 'wxch', human);
 
-  if (!trigger?.found) {
+  const readTrigger = () =>
+    evalAllRoots(page, (roots) => {
+      for (const { name, root, offsetX, offsetY } of roots) {
+        const row =
+          root.querySelector('.post-with-mark-tag') ||
+          Array.from(root.querySelectorAll('.form-item')).find((el) => /视频标注/.test(el.innerText || ''));
+        const disp = row?.querySelector('.select-display');
+        if (disp) {
+          const text = (disp.innerText || '').replace(/\s+/g, ' ').trim();
+          const r = disp.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) continue;
+          return {
+            root: name,
+            already: /含AI生成内容/.test(text),
+            text,
+            x: r.left + (offsetX || 0),
+            y: r.top + (offsetY || 0),
+            width: r.width,
+            height: r.height,
+          };
+        }
+      }
+      return null;
+    });
+
+  const initial = await readTrigger();
+  if (!initial) {
     console.warn('[wxch] 未找到「视频标注」下拉框');
     return { ok: false, reason: 'trigger not found' };
   }
-  if (trigger.already) {
-    console.log('WXCH_AI_DECLARED', trigger.text);
-    return { ok: true, already: true, text: trigger.text };
+  if (initial.already) {
+    console.log('WXCH_AI_DECLARED', initial.text);
+    return { ok: true, already: true, text: initial.text };
   }
 
-  await humanPause(700, 1100, '展开视频标注', 'wxch');
-
-  // Ensure dropdown actually opened; fallback to mouse click if needed
-  const isOpen = await evalAllRoots(page, (roots) => {
-    for (const { root } of roots) {
-      const opts = root.querySelector('.post-with-mark-tag .mark-tag-options, .mark-tag-options');
-      if (opts && opts.getBoundingClientRect().height > 10) return true;
-    }
-    return false;
+  await h.clickWithScroll(readTrigger, {
+    kind: 'button',
+    step: 'wxch_open_ai_mark',
+    fallbackFn: () =>
+      evalAllRoots(page, (roots) => {
+        for (const { root } of roots) {
+          const disp = root.querySelector('.post-with-mark-tag .select-display');
+          if (disp) {
+            disp.click(); // @fingerprint-fallback: wujie shadowRoot unreachable fallback
+            return true;
+          }
+        }
+        return false;
+      }),
   });
-  if (!isOpen && trigger.x > 0) {
-    await humanMouseClick(page, trigger.x, trigger.y, { radius: 2, tag: 'wxch' });
-    await humanPause(700, 1100);
-  }
+  await h.pause(700, 1100, '展开视频标注');
 
-  const picked = await evalAllRoots(page, (roots) => {
-    for (const { root } of roots) {
-      const opts = Array.from(root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'));
-      const hit = opts.find((el) => {
-        const main = el.querySelector('.option-main') || el;
-        return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
-      });
-      if (hit) {
-        hit.scrollIntoView({ block: 'center' });
-        hit.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-        hit.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        hit.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
-        hit.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-        hit.click();
-        return { ok: true, text: (hit.innerText || '').trim() };
+  const getOptionBox = () =>
+    evalAllRoots(page, (roots) => {
+      for (const { root, offsetX, offsetY } of roots) {
+        const opts = Array.from(root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'));
+        const hit = opts.find((el) => {
+          const main = el.querySelector('.option-main') || el;
+          return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
+        });
+        if (hit) {
+          const r = hit.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+          }
+        }
       }
-    }
-    return { ok: false };
+      return null;
+    });
+
+  const picked = await h.clickWithScroll(getOptionBox, {
+    kind: 'button',
+    step: 'wxch_pick_ai_option',
+    fallbackFn: () =>
+      evalAllRoots(page, (roots) => {
+        for (const { root } of roots) {
+          const opts = Array.from(root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'));
+          const hit = opts.find((el) => {
+            const main = el.querySelector('.option-main') || el;
+            return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
+          });
+          if (hit) {
+            hit.click(); // @fingerprint-fallback: wujie shadowRoot unreachable fallback
+            return true;
+          }
+        }
+        return false;
+      }),
   });
 
-  if (!picked?.ok) {
+  if (!picked.ok) {
     console.warn('[wxch] 未找到「含AI生成内容」视频标注项');
     return { ok: false, reason: 'option not found' };
   }
-  await humanPause(600, 1000, '选择视频标注后', 'wxch');
+  await h.pause(600, 1000, '选择视频标注后');
 
   const afterText = await evalAllRoots(page, (roots) => {
     for (const { root } of roots) {
@@ -344,81 +362,68 @@ export async function declareChannelsAiGenerated(page) {
 /**
  * B站：在「* 创作声明」中选择「含AI生成内容」。
  */
-export async function declareBilibiliAiGenerated(page) {
-  const trigger = await page.evaluate(() => {
-    const container =
-      document.querySelector('.creation-statement-container') ||
-      Array.from(document.querySelectorAll('.form-item')).find((el) =>
-        /^创作声明$/.test((el.querySelector('h3.section-title-content-main')?.innerText || '').trim()),
-      );
-    const select = container?.querySelector('.bcc-select');
-    if (!select) return { found: false };
-    const input = select.querySelector('.bcc-select-input-inner');
-    const wrap = select.querySelector('.bcc-select-input-wrap') || select;
-    const current = (input?.value || select.innerText || '').replace(/\s+/g, ' ').trim();
-    wrap.scrollIntoView({ block: 'center' });
-    const r = wrap.getBoundingClientRect();
-    if (!/含AI生成内容/.test(current)) wrap.click();
-    return {
-      found: true,
-      already: /含AI生成内容/.test(current),
-      text: current,
-      x: r.left + r.width / 2,
-      y: r.top + r.height / 2,
-    };
-  });
+export async function declareBilibiliAiGenerated(page, { human = null } = {}) {
+  const h = sessionFor(page, 'bili', human);
 
-  if (!trigger.found) {
+  const readTrigger = () =>
+    page.evaluate(() => {
+      const container =
+        document.querySelector('.creation-statement-container') ||
+        Array.from(document.querySelectorAll('.form-item')).find((el) =>
+          /^创作声明$/.test((el.querySelector('h3.section-title-content-main')?.innerText || '').trim()),
+        );
+      const select = container?.querySelector('.bcc-select');
+      if (!select) return null;
+      const input = select.querySelector('.bcc-select-input-inner');
+      const wrap = select.querySelector('.bcc-select-input-wrap') || select;
+      const current = (input?.value || select.innerText || '').replace(/\s+/g, ' ').trim();
+      const r = wrap.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return {
+        already: /含AI生成内容/.test(current),
+        text: current,
+        x: r.left,
+        y: r.top,
+        width: r.width,
+        height: r.height,
+      };
+    });
+
+  const initial = await readTrigger();
+  if (!initial) {
     console.warn('[bili] 未找到「创作声明」选择框');
     return { ok: false, reason: 'select not found' };
   }
-  if (trigger.already) {
-    console.log('BILIBILI_AI_DECLARED', trigger.text);
-    return { ok: true, already: true, text: trigger.text };
+  if (initial.already) {
+    console.log('BILIBILI_AI_DECLARED', initial.text);
+    return { ok: true, already: true, text: initial.text };
   }
 
-  await humanPause(600, 1000, '展开创作声明', 'bili');
+  await h.clickWithScroll(readTrigger, { kind: 'button', step: 'bili_open_ai_select' });
+  await h.pause(600, 1000, '展开创作声明');
 
-  const listVisible = await page.evaluate(() => {
-    const list = document.querySelector('.creation-statement-container .bcc-select-list-wrap, .creation-statement-container .bcc-select-option-list');
-    return !!(list && list.getBoundingClientRect().height > 10);
-  });
-  if (!listVisible && trigger.x > 0) {
-    await humanMouseClick(page, trigger.x, trigger.y, { radius: 2, tag: 'bili' });
-    await humanPause(600, 1000);
-  }
+  const getOptionBox = () =>
+    page.evaluate(() => {
+      const list = document.querySelector('.creation-statement-container .bcc-select-option-list') || document;
+      const hit = Array.from(list.querySelectorAll('li.bcc-option, .bcc-option')).find(
+        (el) => (el.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容',
+      );
+      if (!hit) return null;
+      const r = hit.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+    });
 
-  const optInfo = await page.evaluate(() => {
-    const list = document.querySelector('.creation-statement-container .bcc-select-option-list') || document;
-    const hit = Array.from(list.querySelectorAll('li.bcc-option, .bcc-option')).find(
-      (el) => (el.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容',
-    );
-    if (!hit) return null;
-    hit.scrollIntoView({ block: 'center' });
-    const r = hit.getBoundingClientRect();
-    hit.click();
-    return { text: (hit.innerText || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  });
-
-  if (!optInfo) {
+  const optClick = await h.clickWithScroll(getOptionBox, { kind: 'button', step: 'bili_pick_ai_option' });
+  if (!optClick.ok) {
     console.warn('[bili] 未找到「含AI生成内容」创作声明项');
     return { ok: false, reason: 'option not found' };
   }
-  await humanPause(600, 1000, '选择创作声明后', 'bili');
+  await h.pause(600, 1000, '选择创作声明后');
 
-  let after = await page.evaluate(() => {
+  const after = await page.evaluate(() => {
     const inp = document.querySelector('.creation-statement-container .bcc-select-input-inner');
     return (inp?.value || '').trim();
   });
-  if (!/含AI生成内容/.test(after) && optInfo.x > 0) {
-    await humanMouseClick(page, optInfo.x, optInfo.y, { radius: 2, tag: 'bili' });
-    await humanPause(600, 1000);
-    after = await page.evaluate(() => {
-      const inp = document.querySelector('.creation-statement-container .bcc-select-input-inner');
-      return (inp?.value || '').trim();
-    });
-  }
-
   const ok = /含AI生成内容/.test(after);
   if (ok) {
     console.log('BILIBILI_AI_DECLARED', after);

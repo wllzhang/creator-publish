@@ -22,15 +22,22 @@ node runtime/run.mjs --platform <id> ...
 | `gmail` | email 适配器（默认 draft，附件先校验存在与芯片上传） |
 | `wechat_mp` | 官方 API（SSH 出口 / local） |
 
-### 社媒示例
+### 社媒示例（默认 `ready` 无感兼容停留 + 共享 Space 多 Tab 批量 + 指纹自检）
 
 ```powershell
-node runtime/run.mjs --platform douyin --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "Title" --topics "a,b" --ai-generated
-node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --images "C:\a.jpg,C:\b.jpg" --title "Title" --body "caption"
-node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --video "C:\abs\video.mp4" --cover "C:\abs\cover.png" --title "Title" --body "caption" --ai-generated
-node runtime/run.mjs --platform weixin_channels --profile-id "Profile 2" --video "C:\abs\视频.mp4" --title "短标题" --body "描述" --ai-generated
-node runtime/run.mjs --platform x --profile-id "Profile 2" --body "Post text" --images "C:\a.png" --topics "AI,Dev"
-node runtime/run.mjs --platform youtube --profile-id "Profile 2" --video "C:\abs\video.mp4" --title "Video Title" --body "Description" --topics "tag1,tag2" --cover "C:\abs\cover.jpg"
+# 1. 运行本地机器指纹自检（含静态代码扫描 + Ego 实时探针 + isTrusted 校验；加 --online 可抽测第三方反爬站）
+node runtime/run.mjs --audit-fingerprint --profile-id "Profile 2"
+
+# 2. 同内容多平台共用 1 个 Space（有草稿箱先存草稿再重开编辑页停留；抖音直接留在发布页）
+node runtime/run.mjs --platform douyin --profile-id "Profile 2" --space-name "publish-demo" --video "C:\abs\video.mp4" --title "Title" --topics "a,b" --ai-generated
+node runtime/run.mjs --platform bilibili --profile-id "Profile 2" --space-name "publish-demo" --video "C:\abs\video.mp4" --title "Title" --topics "a,b" --ai-generated
+node runtime/run.mjs --platform weixin_channels --profile-id "Profile 2" --space-name "publish-demo" --video "C:\abs\视频.mp4" --title "短标题" --body "描述" --schedule-time "2026-12-03 18:00"
+node runtime/run.mjs --platform xiaohongshu --profile-id "Profile 2" --space-name "publish-demo" --images "C:\a.jpg,C:\b.jpg" --title "Title" --body "caption"
+node runtime/run.mjs --platform x --profile-id "Profile 2" --space-name "publish-demo" --body "Post text" --images "C:\a.png" --topics "AI,Dev"
+node runtime/run.mjs --platform youtube --profile-id "Profile 2" --space-name "publish-demo" --video "C:\abs\video.mp4" --title "Video Title" --body "Description" --topics "tag1,tag2" --cover "C:\abs\cover.jpg"
+
+# 3. 静默囤稿（不留页面）：显式传 --mode draft
+node runtime/run.mjs --platform bilibili --profile-id "Profile 2" --mode draft --video "C:\abs\video.mp4" --title "Title"
 ```
 
 视频号须用**可用成片**（过短残片可能无法保存草稿）。

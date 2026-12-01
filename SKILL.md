@@ -60,25 +60,29 @@ node reach/cli.mjs check [channel]
 
 ---
 
-## Part B: Draft-First Multi-Platform Publishing (`runtime/`)
+## Part B: Ready-First / Draft-Backed Multi-Platform Publishing (`runtime/`)
 
 **No content directories.** Every input is a parameter value or an absolute file path.
 
 ### Call shape
 
 ```text
-node runtime/run.mjs --platform <id> [profileId + platform fields] [mode?]
+node runtime/run.mjs --platform <id> [profileId + platform fields] [--mode ready|draft|submit] [--space-name <name>] [--human-preset default|careful]
+node runtime/run.mjs --audit-fingerprint --profile-id "<id>" [--online] [--result-file <path>]
 ```
 
 | Common | Meaning |
 |---|---|
 | `profileId` | Ego profile id (required for browser platforms; optional for `wechat_mp` original-declaration step) |
 | `platform` | see [`platforms/`](platforms/) |
-| `mode` | `draft` = stop before final publish; `submit` = confirm. Omit → platform `default_mode` |
+| `mode` | `ready` (default for social & `wechat_mp`): platforms with a real draft box save draft FIRST then reopen the draft edit tab and keep it open; platforms without a multi-draft box (`douyin`) stay directly on the filled publish tab without clicking stash-leave. `draft` = save draft / stash and close tab (unless `--keep-open`). `submit` = confirm (blocked on ready/draft-only platforms) |
+| `space-name` / `space-id` | Share one Ego `TaskSpace` across multiple platforms or episodes (multi-tab batching; earlier kept tabs are adopted & preserved) |
+| `human-preset` | Behavioral humanization speed preset (`default` \| `careful`) implementing Fitts' Law Bezier mouse strokes, whole-notch wheel scrolling, and CHI 2018 keystroke timing |
+| `audit-fingerprint` / `allow-fingerprint-risk` | `--audit-fingerprint [--online]` runs static + live Ego fingerprint & `isTrusted` audit. Every publish run runs a pre-flight fingerprint probe, blocks on `CRITICAL` (unless `--allow-fingerprint-risk`), and emits `CREATOR_PUBLISH_REPORT=<json>` with all findings & behavioral fallbacks |
 | `hotspot` / `activity` / `no-auto-hotspot` | Social platforms auto-associate platform hotspot/trending suggestions/activities from `topics` + `title`; pass `--hotspot`/`--activity` to override or `--no-auto-hotspot` to disable |
-| `ai-generated` | Social platforms (`douyin` / `xiaohongshu` / `weixin_channels` / `bilibili`): pass `--ai-generated` to select AI-content disclosure (default `false`); `kdp_ebook` uses `yes` \| `no` |
-| `shot-dir` | Optional directory for before/after draft proof screenshots |
-| `keep-open` | Optional flag (`--keep-open`) to retain the browser tab instead of closing the Ego `taskSpace` |
+| `ai-generated` | Social platforms (`douyin` / `xiaohongshu` / `weixin_channels` / `bilibili` / `youtube`): pass `--ai-generated` to select AI-content disclosure (default `false`); `kdp_ebook` uses `yes` \| `no` |
+| `shot-dir` / `result-file` | Optional directory for proof screenshots / JSON path for structured `CREATOR_PUBLISH_REPORT` |
+| `keep-open` | Automatically `true` in `ready` mode; optional in `draft` mode to keep the tab open |
 
 Fields per platform: [`platforms/`](platforms/). Summary:
 
@@ -116,8 +120,9 @@ Fields per platform: [`platforms/`](platforms/). Summary:
 ## Hard Safety Boundaries
 
 - **Read vs Write isolation**: `reach/` is strictly read-only and never invokes publishing code; `runtime/` handles publishing only.
-- **Draft-first gate**: Social platforms (`douyin`, `bilibili`, `weixin_channels`, `xiaohongshu`, `x`, `youtube`, `wechat_mp`, `gmail`) default to `draft`. Never click final publish unless explicitly authorized in this turn and the platform allows `submit`.
-- **Profile integrity**: Every Ego `taskSpace` must use the explicitly passed `profileId` with human-like random pacing between UI actions.
+- **Ready/Draft-first gate**: Social platforms (`douyin`, `bilibili`, `weixin_channels`, `xiaohongshu`, `x`, `youtube`, `wechat_mp`) default to `ready` (stop before final publish and hand open edit/publish tabs to user). Never click final publish unless explicitly authorized in this turn and the platform allows `submit`.
+- **Fingerprint proactive reporting**: Every publish run emits `CREATOR_PUBLISH_REPORT=<json>`. Callers/Agents MUST proactively surface all `fingerprintAudit.findings` and `behavioralFallbacks` to the user — never swallow fingerprint warnings silently.
+- **Profile integrity**: Every Ego `taskSpace` must use the explicitly passed `profileId`, CloakBrowser-grade humanized interactions (`human_ego.mjs`), zero DOM upload-id mutation, and `handOff()` on login/CAPTCHA.
 - **Absolute paths**: Media uploads and proof screenshots accept absolute paths only.
 - **WeChat MP egress**: Pass `--ssh-key` (or `WECHAT_MP_SSH_KEY`) when using Tencent whitelist SSH egress from Linux/Muse (auto-uses `~/.ssh/id_ed25519_muse` if present).
 - **Zero secrets in tree**: Never commit tokens, cookies, or `.env` files into the skill tree.

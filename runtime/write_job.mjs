@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Write creator-publish job.json.
- * Always: --platform --profile-id
+ * Always: --platform --profile-id (except wechat_mp API-only)
  * Never a "content directory" — only field values or absolute file paths.
  */
 import fs from 'node:fs';
@@ -15,10 +15,11 @@ const PLATFORMS = new Set([
   'fanqie_short', 'ximalaya_audio', 'kdp_ebook', 'x', 'youtube',
 ]);
 const DEFAULT_MODE = {
-  douyin: 'draft', bilibili: 'draft', weixin_channels: 'draft', xiaohongshu: 'draft', wechat_mp: 'draft',
-  x: 'draft', youtube: 'draft',
+  douyin: 'ready', bilibili: 'ready', weixin_channels: 'ready', xiaohongshu: 'ready', wechat_mp: 'ready',
+  x: 'ready', youtube: 'ready',
   fanqie_short: 'submit', ximalaya_audio: 'submit', kdp_ebook: 'submit',
 };
+const VALID_SOCIAL_MODES = new Set(['ready', 'draft', 'submit']);
 
 function absOrNull(p) {
   if (!p) return null;
@@ -54,16 +55,20 @@ if (!PLATFORMS.has(platform)) {
   console.error('unknown --platform', platform);
   process.exit(2);
 }
-// Ego platforms need profileId; wechat_mp is official API only.
+// Ego platforms need profileId; wechat_mp is official API only unless profileId is given.
 const profileId = platform === 'wechat_mp'
   ? (args['profile-id'] || null)
   : need(args, 'profile-id');
 const topics = splitList(args.topics || args.tags);
 const images = splitList(args.images).map((p) => absOrNull(p));
 const keywords = splitList(args.keywords);
-const mode = args.mode || DEFAULT_MODE[platform];
-if ((platform === 'x' || platform === 'youtube') && (args.submit || mode !== 'draft')) {
-  console.error(`Draft-only safety gate blocks submit on '${platform}'`);
+const mode = String(args.mode || DEFAULT_MODE[platform]).trim().toLowerCase();
+if (!VALID_SOCIAL_MODES.has(mode)) {
+  console.error(`invalid --mode "${mode}" (want: ready | draft | submit)`);
+  process.exit(2);
+}
+if ((platform === 'x' || platform === 'youtube') && (args.submit || mode === 'submit')) {
+  console.error(`Draft/ready-only safety gate blocks submit on '${platform}'`);
   process.exit(2);
 }
 const out = path.resolve(args.out || tmpJoin('creator-publish-job.json'));
@@ -73,23 +78,45 @@ const autoHotspot = !(
   args['auto-hotspot'] === 'false'
 );
 const aiGenerated = parseBoolFlag(args['ai-generated'], false);
+const noOriginal = parseBoolFlag(args['no-original'], false);
+const noMassNotify = parseBoolFlag(args['no-mass-notify'] ?? args['cancel-notify'], false);
+const allowFingerprintRisk = parseBoolFlag(args['allow-fingerprint-risk'], false);
+const humanPreset = String(args['human-preset'] || 'default').trim().toLowerCase();
+if (!['default', 'careful'].includes(humanPreset)) {
+  console.error(`invalid --human-preset "${humanPreset}" (want: default | careful)`);
+  process.exit(2);
+}
 const rawSchedule = args['schedule-time'] || args.schedule || null;
 const scheduleInfo = rawSchedule ? parseScheduleTime(rawSchedule) : null;
 const scheduleTime = scheduleInfo ? scheduleInfo.dateTimeStr : null;
+const keepOpen =
+  mode === 'ready'
+    ? true
+    : parseBoolFlag(args['keep-open'], false);
 
 const job = {
   platform,
   mode,
   profileId,
+  spaceName: args['space-name'] ? String(args['space-name']).trim() : null,
+  spaceId: args['space-id'] != null && args['space-id'] !== '' ? Number(args['space-id']) : null,
+  humanPreset,
+  allowFingerprintRisk,
+  resultFile: absOrNull(args['result-file']),
   scheduleTime,
-  keepOpen: args['keep-open'] === true || args['keep-open'] === 'true',
+  keepOpen,
   aiGenerated,
+  noOriginal,
+  noMassNotify,
   // video platforms
   video: absOrNull(args.video),
   title: args.title || null,
   shortTitle: args['short-title'] || null,
   topics,
   cover: absOrNull(args.cover),
+  coverVertical: absOrNull(args['cover-vertical']),
+  coverHorizontal: absOrNull(args['cover-horizontal']),
+  coverCrop: args['cover-crop'] ? String(args['cover-crop']).trim() : null,
   body: readMaybeFile(args.body, args['body-file']),
   shotDir: absOrNull(args['shot-dir']),
   hotspot: args.hotspot || null,

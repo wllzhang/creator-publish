@@ -314,6 +314,15 @@ for (const p of bodyImages) {
 const noComment = !!args['no-comment'];
 const onlyFansComment = !!args['only-fans-comment'];
 const noOriginal = !!args['no-original'];
+const aiGenerated = args['ai-generated'] === true || args['ai-generated'] === 'true';
+const scheduleTime = String(args['schedule-time'] || args.schedule || '').trim();
+const explicitMassNotify = args['mass-notify'] === true || args['mass-notify'] === 'true';
+const noMassNotify =
+  args['no-mass-notify'] === true ||
+  args['no-mass-notify'] === 'true' ||
+  args['cancel-notify'] === true ||
+  args['cancel-notify'] === 'true' ||
+  (Boolean(scheduleTime) && !explicitMassNotify);
 const profileId = String(
   args['profile-id'] || process.env.WECHAT_MP_PROFILE_ID || fileEnv.WECHAT_MP_PROFILE_ID || '',
 ).trim();
@@ -348,10 +357,17 @@ try {
     runSshEgress({ host: resolved.target, sshKey, ...common });
   }
 
-  // Post-step via Ego browser: declare Original (声明原创) & verify Comments (开启留言)
-  // Official WeChat MP draft/add API supports need_open_comment=1 but has no API field for Original declaration.
-  if (!noOriginal && profileId) {
-    console.log(`[*] Ego post-step: declaring Original (原创) & verifying Comments (留言) via profileId="${profileId}"...`);
+  // Post-step via Ego browser: declare Original (声明原创), verify Comments (开启留言),
+  // optionally declare AI creation source (创作来源 -> 内容由AI生成), and in ready mode keep the draft edit tab open.
+  const reqMode = String(args.mode || 'ready').trim().toLowerCase();
+  const keepOpen = reqMode === 'ready' ? true : (args['keep-open'] === true || args['keep-open'] === 'true');
+  const shouldRunEgo = Boolean(
+    profileId && (!noOriginal || aiGenerated || scheduleTime || noMassNotify || reqMode === 'ready'),
+  );
+  if (shouldRunEgo) {
+    console.log(
+      `[*] Ego post-step: original=${!noOriginal} comment=${!noComment} aiGenerated=${aiGenerated} schedule="${scheduleTime}" noMassNotify=${noMassNotify} profileId="${profileId}" mode="${reqMode}"...`,
+    );
     const resultJson = fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, 'utf8')) : {};
     const jobPath = tmpJoin(`creator-publish-wechat-mp-original-${Date.now().toString(16)}.json`);
     fs.writeFileSync(
@@ -359,16 +375,24 @@ try {
       JSON.stringify(
         {
           platform: 'wechat_mp',
-          mode: 'draft',
+          mode: reqMode,
           profileId,
+          spaceName: args['space-name'] ? String(args['space-name']).trim() : null,
+          spaceId: args['space-id'] != null && args['space-id'] !== '' ? Number(args['space-id']) : null,
+          humanPreset: String(args['human-preset'] || 'default').trim().toLowerCase(),
+          allowFingerprintRisk: args['allow-fingerprint-risk'] === true || args['allow-fingerprint-risk'] === 'true',
+          resultFile: args['result-file'] ? path.resolve(String(args['result-file'])).replace(/\\/g, '/') : null,
           title,
           author: common.author,
           mediaId: resultJson.media_id || '',
-          original: true,
+          original: !noOriginal,
+          aiGenerated,
+          scheduleTime: scheduleTime || null,
+          noMassNotify,
           comment: !noComment,
           onlyFansComment,
           shotDir,
-          keepOpen: args['keep-open'] === true || args['keep-open'] === 'true',
+          keepOpen,
         },
         null,
         2,
@@ -381,18 +405,23 @@ try {
     });
     try { fs.unlinkSync(jobPath); } catch { /* ignore */ }
     if (ec !== 0) {
-      console.error(`[!] Ego original declaration step exited with code ${ec}`);
+      console.error(`[!] Ego post-step exited with code ${ec}`);
       process.exit(ec);
     }
     if (fs.existsSync(out)) {
-      const merged = { ...resultJson, original_declared: true, comment_enabled: !noComment };
+      const merged = {
+        ...resultJson,
+        original_declared: !noOriginal,
+        comment_enabled: !noComment,
+        ai_declared: aiGenerated,
+      };
       fs.writeFileSync(out, JSON.stringify(merged, null, 2), 'utf8');
     }
-  } else if (!noOriginal && !profileId) {
+  } else if ((!noOriginal || aiGenerated) && !profileId) {
     console.log(
       '[!] API draft saved with need_open_comment=' +
         (noComment ? '0' : '1') +
-        '; pass --profile-id "<EgoProfile>" (or set WECHAT_MP_PROFILE_ID) to also auto-declare Original (原创) in mp.weixin.qq.com.',
+        '; pass --profile-id "<EgoProfile>" (or set WECHAT_MP_PROFILE_ID) to also auto-declare Original (原创) / AI source (创作来源) in mp.weixin.qq.com.',
     );
   }
 } finally {

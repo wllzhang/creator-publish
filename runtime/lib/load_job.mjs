@@ -29,8 +29,20 @@ export function loadJob(argv = process.argv.slice(2)) {
   }
   const job = JSON.parse(fs.readFileSync(jobPath, 'utf8'));
   if (!job.profileId) job.profileId = 'Profile 2';
-  if (!job.mode) job.mode = 'draft';
-  console.log('[job]', jobPath, JSON.stringify({ platform: job.platform, mode: job.mode, profileId: job.profileId }));
+  if (!job.mode) job.mode = 'ready';
+  if (!job.humanPreset) job.humanPreset = 'default';
+  if (job.mode === 'ready' && job.keepOpen === undefined) job.keepOpen = true;
+  console.log(
+    '[job]',
+    jobPath,
+    JSON.stringify({
+      platform: job.platform,
+      mode: job.mode,
+      profileId: job.profileId,
+      spaceName: job.spaceName || null,
+      humanPreset: job.humanPreset,
+    }),
+  );
   return { job, jobPath };
 }
 

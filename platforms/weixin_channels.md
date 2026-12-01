@@ -4,8 +4,8 @@
 id: weixin_channels
 capabilities: [video_mp4]
 via: ego
-default_mode: draft
-allowed_modes: [draft, submit]
+default_mode: ready
+allowed_modes: [ready, draft, submit]
 ```
 
 ## inputs（video_mp4）
@@ -15,10 +15,13 @@ allowed_modes: [draft, submit]
 | profileId | yes | ego profile |
 | video | yes | absolute path to **usable** mp4（正式成片；过短/残片可能上传后仍无法保存草稿） |
 | title | yes | short title |
+| cover / cover-vertical / cover-horizontal | no | 自定义封面（支持「个人主页卡片 3:4」+「分享卡片 4:3」双槽位；单传 `--cover` 按图片宽高自动匹配） |
 | body | no | description（未传则回退为 `title`） |
 | topics | no | topic/hashtag list（优先点选 `#话题` 下拉热词；无下拉时敲空格 `Space` 生成真实可点击蓝色 `<span class="hl topic">` 标签） |
 | hotspot / activity | no | optional explicit topic/activity match keyword(s); defaults to auto-derived keywords from `topics` + `title` |
-| ai-generated | no | boolean flag（默认 `false`；传 `--ai-generated` 时在 `wujie-shadow`「视频标注」选择 `含AI生成内容` → `WXCH_AI_DECLARED`） |
+| ai-generated | no | boolean flag（默认 `false`；传 `--ai-generated` 时在 `wujie-shadow`「视频标注」选择 `含AI生成内容` → `WXCH_AI_DECLARED`，并在 `mode=ready` 重开草稿后自动补填） |
+| no-original | no | boolean flag（默认声明原创：勾选「声明原创」并在「原创权益」弹窗点击「声明原创」→ `WXCH_ORIGINAL_DECLARED`；传 `--no-original` 跳过） |
+| schedule-time | no | 定时发表时间（如 `"2026-12-02 11:00"`）；`mode=ready` 下先保草稿再从草稿箱重开编辑页并补填「定时发表 → 定时」日期时间 |
 | no-auto-hotspot / shot-dir | no | disable auto recommended-topic / activity matching or set screenshot directory |
 
 ## notes

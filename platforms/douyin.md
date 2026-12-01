@@ -4,8 +4,8 @@
 id: douyin
 capabilities: [video_mp4]
 via: ego
-default_mode: draft
-allowed_modes: [draft, submit]
+default_mode: ready
+allowed_modes: [ready, draft, submit]
 ```
 
 ## inputs（video_mp4）
@@ -14,7 +14,8 @@ allowed_modes: [draft, submit]
 |---|---|---|
 | profileId | yes | ego profile |
 | video | yes | absolute path to mp4 |
-| title | yes | title |
+| title | yes | title（上限 30 字，超出自动截断保护） |
+| cover / cover-vertical / cover-horizontal | no | 自定义封面（支持「竖封面3:4」+「横封面4:3」双槽位；单传 `--cover` 按图片宽高自动匹配竖/横槽位） |
 | topics | no | topic/hashtag list（抖音单条最多支持 5 个 `#话题`，超出会自动截断前 5 个以避免编辑器粘连） |
 | body | no | optional description placed before topics |
 | hotspot / activity | no | optional explicit hotspot / official activity keyword(s); defaults to auto-derived keywords from `topics` + `title` |

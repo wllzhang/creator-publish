@@ -1,11 +1,18 @@
 /**
- * 抖音入草稿（填表 + 自动选热词话题/关联热点/官方活动 + 点「暂存离开」停在发布前）。
- * 先 node write_job.mjs，再在 ego 中跑本脚本。
- * job: profileId, video, title, topics[]（最多取前 5 个）, body?, hotspot?, activity?, autoHotspot?, shotDir?
+ * 抖音发布适配（无真草稿箱平台 · 无感兼容）：
+ * - mode=ready（默认）：上传视频 → CloakBrowser 级拟人填满标题/正文/≤5话题/关联热点/官方活动/AI声明/定时发布
+ *   → 不点「暂存离开」，直接保留 /content/publish 发布页移交用户核对并点击最终发布（支持多标签页批量互不覆盖）。
+ * - mode=draft：兼容旧逻辑，点击「暂存离开」并验证恢复横幅，结束后按 keepOpen 决定留页或关页。
+ *
+ * job: profileId, mode?, spaceName?, spaceId?, humanPreset?, allowFingerprintRisk?, resultFile?,
+ *      video, title, topics[]（最多 5 个）, body?, hotspot?, activity?, autoHotspot?, aiGenerated?, scheduleTime?, shotDir?
  */
+import fs from 'node:fs';
 import path from 'node:path';
-import { humanPause, humanMouseClick, humanClickSelector, humanInsertText } from '../lib/pace.mjs';
 import { loadJob, abs } from '../lib/load_job.mjs';
+import { createHumanSession } from '../lib/human_ego.mjs';
+import { openPublishTab, finalizePublishTab } from '../lib/space_manager.mjs';
+import { runRuntimeFingerprintProbe, createTelemetryReporter } from '../lib/fingerprint_guard.mjs';
 import {
   resolveShotDir,
   safeShot,
@@ -15,12 +22,16 @@ import {
   scoreCandidateMatch,
   parseScheduleTime,
   suppressNativeFileDialog,
+  readImageDimensions,
 } from '../lib/ego_dom.mjs';
 import { declareDouyinAiGenerated } from '../lib/ai_declare.mjs';
 
 const { job } = loadJob();
+const mode = job.mode || 'ready';
 const videoPath = abs(job.video);
-const title = job.title;
+const rawTitle = String(job.title || '').trim();
+const titleChars = Array.from(rawTitle);
+const title = titleChars.length > 30 ? titleChars.slice(0, 30).join('').replace(/[，。；：、,\s]+$/, '') : rawTitle;
 const rawTopics = Array.isArray(job.topics) ? job.topics : [];
 const topics = normalizeTopics(rawTopics, { max: 5 });
 const bodyText = job.body ? String(job.body).trim() : '';
@@ -29,14 +40,227 @@ const hotspotKeywords = deriveHotspotKeywords(job);
 const shotDir = resolveShotDir(job);
 const schedule = parseScheduleTime(job.scheduleTime);
 
+function existingFileOrNull(p) {
+  if (!p) return null;
+  const full = abs(p);
+  return full && fs.existsSync(full.replace(/\//g, path.sep)) ? full : null;
+}
+
+// Resolve Douyin dual-cover slots (竖封面 3:4 + 横封面 4:3)
+let coverVertical = existingFileOrNull(job.coverVertical);
+let coverHorizontal = existingFileOrNull(job.coverHorizontal);
+const singleCover = existingFileOrNull(job.cover);
+if (singleCover && (!coverVertical || !coverHorizontal)) {
+  const dim = readImageDimensions(singleCover);
+  if (dim?.orientation === 'vertical') {
+    if (!coverVertical) coverVertical = singleCover;
+  } else if (dim?.orientation === 'horizontal') {
+    if (!coverHorizontal) coverHorizontal = singleCover;
+  } else {
+    if (!coverVertical) coverVertical = singleCover;
+    else if (!coverHorizontal) coverHorizontal = singleCover;
+  }
+}
+
 if (!videoPath || !title) throw new Error('job 需要 video + title');
+if (titleChars.length > 30) {
+  console.warn(`[dy] 抖音标题上限 30 字，已智能截断为: ${title}`);
+}
 if (rawTopics.length > 5) {
   console.warn(`[dy] 抖音单条最多支持 5 个 #话题，已截断前 5 个: ${topics.join(', ')}`);
 }
 
-async function pickDouyinTopicSuggestion(page, keyword) {
+async function uploadDouyinCovers(page, human, { vertical, horizontal }) {
+  if (!vertical && !horizontal) return { ok: false, skipped: true };
+  console.log('[dy] 设置自定义封面:', JSON.stringify({ vertical: !!vertical, horizontal: !!horizontal }));
+
+  const firstSlotKeyword = vertical ? '竖封面' : '横封面';
+  const opened = await human.clickWithScroll(
+    () =>
+      page.evaluate((kw) => {
+        const cards = Array.from(document.querySelectorAll('[class*="coverControl"]'));
+        const card = cards.find((el) => (el.innerText || '').includes(kw)) || cards[0];
+        const target = card?.querySelector('[class*="cover-"]') || card;
+        if (!target) return null;
+        const r = target.getBoundingClientRect();
+        return r.width > 20 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      }, firstSlotKeyword),
+    { kind: 'button', step: 'dy_open_cover_modal' },
+  );
+  if (!opened.ok) {
+    console.warn('[dy] 未找到封面设置卡片，跳过自定义封面');
+    return { ok: false, reason: 'cover_card_not_found' };
+  }
+
+  // Wait for cover editor modal
+  let modalOpen = false;
+  for (let i = 0; i < 12; i++) {
+    await human.pause(350, 550);
+    modalOpen = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).some(
+        (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+      ),
+    );
+    if (modalOpen) break;
+  }
+  if (!modalOpen) {
+    console.warn('[dy] 封面编辑弹窗未打开');
+    return { ok: false, reason: 'cover_modal_not_opened' };
+  }
+
+  const uploadedSlots = [];
+
+  async function uploadSingleSlot(tabText, filePath) {
+    // Switch top tab inside modal (「设置竖封面」 or 「设置横封面」)
+    await human.clickWithScroll(
+      () =>
+        page.evaluate((lbl) => {
+          const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
+            (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+          );
+          const modal = modals[modals.length - 1];
+          if (!modal) return null;
+          // Top header tabs have smaller y than bottom action button ("设置横封面")
+          const hits = Array.from(modal.querySelectorAll('div, span, button'))
+            .filter((el) => el.childElementCount <= 1 && (el.innerText || '').trim() === lbl && el.getBoundingClientRect().width > 20)
+            .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+          const tab = hits[0];
+          if (!tab) return null;
+          const r = tab.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }, tabText),
+      { kind: 'button', step: `dy_cover_tab_${tabText}` },
+    );
+    await human.pause(650, 1050, `切换${tabText}`);
+
+    const getUploadBtnBox = () =>
+      page.evaluate(() => {
+        const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
+          (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+        );
+        const modal = modals[modals.length - 1];
+        if (!modal) return null;
+        const btn = Array.from(modal.querySelectorAll('div, span, button')).find((el) => {
+          const t = (el.innerText || '').replace(/\s+/g, '').trim();
+          const r = el.getBoundingClientRect();
+          return r.width > 30 && r.height > 20 && el.childElementCount <= 2 && /^\+?上传封面$|更换封面/.test(t);
+        });
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      });
+
+    const uploadBtnBox = await getUploadBtnBox();
+    if (!uploadBtnBox) {
+      console.warn(`[dy] ${tabText} 未找到「上传封面」按钮`);
+      return false;
+    }
+
+    // Douyin cover modal creates dynamic file chooser on "+ 上传封面" click (verified live!)
+    let attached = false;
+    try {
+      const chooserPromise = page.waitForFileChooser({ timeout: 10_000 });
+      await human.clickBox(uploadBtnBox, { kind: 'button' });
+      const chooser = await chooserPromise;
+      await chooser.setFiles(filePath);
+      attached = true;
+    } catch {
+      // Fallback: if an inline image input is present inside modal, set files directly
+      const hasInlineInput = await page.evaluate(() => {
+        const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
+          (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+        );
+        const modal = modals[modals.length - 1];
+        return Boolean(modal?.querySelector('input[type="file"][accept*="image"]'));
+      });
+      if (hasInlineInput) {
+        await page.setInputFiles('.semi-modal input[type="file"][accept*="image"], [role="dialog"] input[type="file"][accept*="image"]', filePath);
+        attached = true;
+      }
+    }
+
+    if (!attached) {
+      console.warn(`[dy] ${tabText} 文件注入失败`);
+      return false;
+    }
+
+    await human.pause(2200, 3400, `${tabText}上传渲染`);
+
+    // If an intermediate crop confirmation ("确定" / "下一步" / "应用") pops up, click it
+    await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
+            (m) => m.getBoundingClientRect().width > 240,
+          );
+          const topModal = modals[modals.length - 1];
+          if (!topModal) return null;
+          const btn = Array.from(topModal.querySelectorAll('button')).find((b) => {
+            const t = (b.innerText || '').replace(/\s+/g, '').trim();
+            return /^(确定|下一步|确认裁剪)$/.test(t) && !b.disabled && b.getBoundingClientRect().width > 20;
+          });
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      { kind: 'button', step: `dy_cover_subconfirm_${tabText}` },
+    );
+    await human.pause(600, 1000);
+    uploadedSlots.push(tabText);
+    return true;
+  }
+
+  if (vertical) await uploadSingleSlot('设置竖封面', vertical);
+  if (horizontal) await uploadSingleSlot('设置横封面', horizontal);
+
+  // Confirm cover modal with 「完成」
+  const doneClicked = await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
+          (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+        );
+        const modal = modals[modals.length - 1];
+        if (!modal) return null;
+        const btn = Array.from(modal.querySelectorAll('button')).find((b) => {
+          const t = (b.innerText || '').replace(/\s+/g, '').trim();
+          return t === '完成' && !b.disabled && b.getBoundingClientRect().width > 20;
+        });
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }),
+    { kind: 'button', step: 'dy_cover_modal_done' },
+  );
+
+  let closed = false;
+  if (doneClicked.ok) {
+    for (let i = 0; i < 12; i++) {
+      await human.pause(600, 900);
+      const stillOpen = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).some(
+          (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面/.test(m.innerText || ''),
+        ),
+      );
+      if (!stillOpen) {
+        closed = true;
+        break;
+      }
+    }
+  }
+  if (!closed) {
+    await human.pressKey('Escape');
+    await human.pause(500, 800);
+  }
+  if (uploadedSlots.length) {
+    console.log('DOUYIN_COVER_SET:', JSON.stringify({ slots: uploadedSlots, closed }));
+  }
+  return { ok: uploadedSlots.length > 0 && closed, slots: uploadedSlots };
+}
+
+async function pickDouyinTopicSuggestion(page, human, keyword) {
   for (let attempt = 0; attempt < 6; attempt++) {
-    await humanPause(320, 480);
+    await human.pause(300, 460);
     const candidates = await page.evaluate(() => {
       const sels = [
         '.mention-suggest-item-container-TVOZMl > div',
@@ -54,10 +278,9 @@ async function pickDouyinTopicSuggestion(page, keyword) {
           if (r.width <= 10 || r.height <= 10 || r.width > 520 || r.height > 72) continue;
           const text = (el.innerText || '').trim();
           if (!text) continue;
-          rows.push({ idx: rows.length, text, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          rows.push({ idx: rows.length, text, x: r.left, y: r.top, width: r.width, height: r.height });
         }
       }
-      // Fallback: generic suggest container leaf rows
       if (!rows.length) {
         for (const el of Array.from(document.querySelectorAll('div[class*="suggest"] div, div[class*="mention"] div'))) {
           if (el.childElementCount > 4) continue;
@@ -65,7 +288,7 @@ async function pickDouyinTopicSuggestion(page, keyword) {
           if (r.width <= 40 || r.height <= 16 || r.width > 520 || r.height > 64) continue;
           const text = (el.innerText || '').trim();
           if (!text || !text.startsWith('#')) continue;
-          rows.push({ idx: rows.length, text, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          rows.push({ idx: rows.length, text, x: r.left, y: r.top, width: r.width, height: r.height });
         }
       }
       return rows.slice(0, 20);
@@ -79,7 +302,6 @@ async function pickDouyinTopicSuggestion(page, keyword) {
       const clean = cleanSuggestLabel(item.text);
       if (!clean) continue;
       let score = scoreCandidateMatch(clean, [keyword]);
-      // Allow live trending variants sharing >=2 chars with keyword (e.g. 加满少花26 -> 油价下调少花26)
       if (score === 0) {
         const kwLower = keyword.toLowerCase();
         const cLower = clean.toLowerCase();
@@ -94,14 +316,14 @@ async function pickDouyinTopicSuggestion(page, keyword) {
     }
 
     if (best) {
-      await humanMouseClick(page, best.x, best.y, { radius: 3, tag: 'dy' });
+      await human.clickBox(best, { kind: 'button' });
       return best;
     }
   }
   return null;
 }
 
-async function topUpRecommendedTopics(page, maxTotal = 5) {
+async function topUpRecommendedTopics(page, human, maxTotal = 5) {
   const existing = await page.evaluate(() => {
     const ed = document.querySelector('.zone-container.editor-kit-container');
     const txt = (ed?.innerText || '').replace(/\u00a0/g, ' ');
@@ -120,7 +342,7 @@ async function topUpRecommendedTopics(page, maxTotal = 5) {
     });
     return nodes.slice(0, 20).map((el) => {
       const r = el.getBoundingClientRect();
-      return { text: (el.innerText || '').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      return { text: (el.innerText || '').trim(), x: r.left, y: r.top, width: r.width, height: r.height };
     });
   });
 
@@ -134,37 +356,34 @@ async function topUpRecommendedTopics(page, maxTotal = 5) {
   let added = 0;
   for (const chip of ranked) {
     if (existing.count + added >= maxTotal) break;
-    await humanMouseClick(page, chip.x, chip.y, { radius: 2, tag: 'dy' });
+    await human.clickBox(chip, { kind: 'button' });
     added++;
     console.log('[dy] DOUYIN_RECOMMEND_TOPIC_ADDED:', chip.text);
-    await humanPause(300, 600);
+    await human.pause(280, 560);
   }
 }
 
-async function associateDouyinHotspotAndActivity(page) {
-  // Expand「扩展信息」only if hotspot field is not yet visible
+async function associateDouyinHotspotAndActivity(page, human) {
   const hasHotspotVisible = await page.evaluate(() =>
     Array.from(document.querySelectorAll('*')).some(
       (el) => el.childElementCount === 0 && /关联热点/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
     ),
   );
   if (!hasHotspotVisible) {
-    const expanded = await page.evaluate(() => {
-      const header = Array.from(document.querySelectorAll('div, span, button')).find((el) => {
-        const t = (el.innerText || '').replace(/\s+/g, '').trim();
-        return (t === '扩展信息' || t === '展开扩展信息' || t === '展开更多') && el.offsetWidth > 0;
+    const getExpandBox = () =>
+      page.evaluate(() => {
+        const header = Array.from(document.querySelectorAll('div, span, button')).find((el) => {
+          const t = (el.innerText || '').replace(/\s+/g, '').trim();
+          return (t === '扩展信息' || t === '展开扩展信息' || t === '展开更多') && el.offsetWidth > 0;
+        });
+        if (!header) return null;
+        const r = header.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
       });
-      if (header) {
-        header.scrollIntoView({ block: 'center' });
-        header.click();
-        return true;
-      }
-      return false;
-    });
-    if (expanded) await humanPause(600, 1000, '展开扩展信息', 'dy');
+    const exp = await human.clickWithScroll(getExpandBox, { kind: 'button', step: 'dy_expand_info' });
+    if (exp.ok) await human.pause(600, 1000, '展开扩展信息');
   }
 
-  // Log available hotspot / activity controls for diagnostics
   const formProbe = await page.evaluate(() => {
     const labels = Array.from(document.querySelectorAll('div, span, label, p'))
       .filter((el) => el.childElementCount <= 1 && el.offsetWidth > 0)
@@ -174,50 +393,47 @@ async function associateDouyinHotspotAndActivity(page) {
   });
   console.log('[dy] hotspot/activity form labels:', JSON.stringify(formProbe));
 
-  // 1) 关联热点 / 申请关联热点（严格锁定单行容器 < 95px，优先定位「点击输入热点词」）
   let hotspotAssociated = false;
-  const hotspotTrigger = await page.evaluate(() => {
-    const lbl = Array.from(document.querySelectorAll('div, span, label')).find((el) => {
-      const t = (el.innerText || '').replace(/\s+/g, '').trim();
-      return (/^(?:申请)?关联热点/.test(t) || t === '热点') && el.childElementCount <= 2 && el.offsetWidth > 0;
-    });
-    if (lbl) lbl.scrollIntoView({ block: 'center' });
+  const getHotspotTrigger = () =>
+    page.evaluate(() => {
+      const lbl = Array.from(document.querySelectorAll('div, span, label')).find((el) => {
+        const t = (el.innerText || '').replace(/\s+/g, '').trim();
+        return (/^(?:申请)?关联热点/.test(t) || t === '热点') && el.childElementCount <= 2 && el.offsetWidth > 0;
+      });
 
-    // Direct match on「点击输入热点词」placeholder/div or input[placeholder*="热点"]
-    const directPh = Array.from(document.querySelectorAll('input[placeholder*="热点"], div, span')).find((el) => {
-      if (el.closest('.zone-container, [contenteditable="true"]')) return false;
-      if (el.matches('input[placeholder*="热点"]')) return el.offsetWidth > 40;
-      const t = (el.innerText || '').replace(/\s+/g, '').trim();
-      return el.childElementCount <= 1 && (t === '点击输入热点词' || t === '请输入热点词') && el.offsetWidth > 40;
-    });
-    if (directPh) {
-      const r = directPh.getBoundingClientRect();
-      return { found: true, kind: 'direct', x: r.left + r.width / 2, y: r.top + r.height / 2, text: directPh.innerText || directPh.getAttribute('placeholder') || '' };
-    }
-
-    if (!lbl) return { found: false };
-    let box = lbl.parentElement;
-    for (let d = 0; d < 2 && box; d++) {
-      const br = box.getBoundingClientRect();
-      if (br.height > 110 || box.querySelector('.zone-container')) break;
-      const inp = box.querySelector('input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), [role="combobox"], .semi-select');
-      if (inp) {
-        const ir = inp.getBoundingClientRect();
-        if (ir.width > 40) {
-          return { found: true, kind: 'row-control', x: ir.left + ir.width / 2, y: ir.top + ir.height / 2, text: inp.getAttribute('placeholder') || inp.innerText || '' };
-        }
+      const directPh = Array.from(document.querySelectorAll('input[placeholder*="热点"], div, span')).find((el) => {
+        if (el.closest('.zone-container, [contenteditable="true"]')) return false;
+        if (el.matches('input[placeholder*="热点"]')) return el.offsetWidth > 40;
+        const t = (el.innerText || '').replace(/\s+/g, '').trim();
+        return el.childElementCount <= 1 && (t === '点击输入热点词' || t === '请输入热点词') && el.offsetWidth > 40;
+      });
+      if (directPh) {
+        const r = directPh.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height, kind: 'direct' };
       }
-      box = box.parentElement;
-    }
-    return { found: true, kind: 'label-only' };
-  });
 
-  if (hotspotTrigger.found && hotspotTrigger.x > 0) {
-    console.log('[dy] hotspot trigger:', JSON.stringify(hotspotTrigger));
+      if (!lbl) return null;
+      let box = lbl.parentElement;
+      for (let d = 0; d < 2 && box; d++) {
+        const br = box.getBoundingClientRect();
+        if (br.height > 110 || box.querySelector('.zone-container')) break;
+        const inp = box.querySelector('input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), [role="combobox"], .semi-select');
+        if (inp) {
+          const ir = inp.getBoundingClientRect();
+          if (ir.width > 40) {
+            return { x: ir.left, y: ir.top, width: ir.width, height: ir.height, kind: 'row-control' };
+          }
+        }
+        box = box.parentElement;
+      }
+      return null;
+    });
+
+  const initialTrigger = await getHotspotTrigger();
+  if (initialTrigger) {
     for (const kw of hotspotKeywords.slice(0, 4)) {
-      await humanMouseClick(page, hotspotTrigger.x, hotspotTrigger.y, { radius: 3, tag: 'dy' });
-      await humanPause(450, 650);
-      // If clicking revealed a focused or newly mounted input in the hotspot row / portal, type into it
+      await human.clickWithScroll(getHotspotTrigger, { kind: 'input', step: 'dy_hotspot_input' });
+      await human.pause(420, 640);
       await page.evaluate(() => {
         const active = document.activeElement;
         if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) return;
@@ -226,11 +442,9 @@ async function associateDouyinHotspotAndActivity(page) {
         );
         inp?.focus();
       });
-      await page.keyboard.press('Control+a');
-      await humanPause(100, 200);
-      await page.keyboard.press('Backspace');
-      await page.keyboard.insertText(kw);
-      await humanPause(1300, 1800, `热点搜索 ${kw}`, 'dy');
+      await human.clearFocused();
+      await human.insertText(kw);
+      await human.pause(1200, 1750, `热点搜索 ${kw}`);
 
       const opts = await page.evaluate(() => {
         const sels = [
@@ -251,7 +465,7 @@ async function associateDouyinHotspotAndActivity(page) {
             if (r.width <= 30 || r.height <= 16) continue;
             const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
             if (!t || /暂无|无匹配|加载中|没有找到|未找到|点击输入热点词|请输入热点词/.test(t)) continue;
-            out.push({ text: t, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+            out.push({ text: t, x: r.left, y: r.top, width: r.width, height: r.height });
           }
         }
         return out.slice(0, 15);
@@ -264,22 +478,22 @@ async function associateDouyinHotspotAndActivity(page) {
           .sort((a, b) => b.score - a.score);
         const pick = ranked[0];
         if (pick && (pick.score > 0 || opts.length <= 10)) {
-          await humanMouseClick(page, pick.x, pick.y, { radius: 3, tag: 'dy' });
+          await human.clickBox(pick, { kind: 'button' });
           console.log('DOUYIN_HOTSPOT_ASSOCIATED:', pick.text);
           hotspotAssociated = true;
-          await humanPause(400, 700);
+          await human.pause(400, 700);
           break;
         }
       }
     }
-    await page.keyboard.press('Escape');
-    await humanPause(200, 400);
+    await human.pressKey('Escape');
+    await human.pause(220, 420);
   }
   if (!hotspotAssociated) {
-    console.log('[dy] no hotspot dropdown match available on current form (continuing draft save)');
+    console.log('[dy] no hotspot dropdown match available on current form');
   }
 
-  // 2) 官方活动（严格限定在官方活动单行容器内，彻底排除 .zone-container 话题胶囊）
+  // 2) 官方活动
   const activityMatch = await page.evaluate(() => {
     const lbl = Array.from(document.querySelectorAll('div, span, label')).find((el) => {
       const t = (el.innerText || '').replace(/\s+/g, '').trim();
@@ -299,7 +513,7 @@ async function associateDouyinHotspotAndActivity(page) {
       if (pills.length) {
         return pills.slice(0, 12).map((p) => {
           const r = p.getBoundingClientRect();
-          return { text: (p.innerText || '').replace(/\s+/g, ' ').trim(), x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          return { text: (p.innerText || '').replace(/\s+/g, ' ').trim(), x: r.left, y: r.top, width: r.width, height: r.height };
         });
       }
       box = box.parentElement;
@@ -314,40 +528,56 @@ async function associateDouyinHotspotAndActivity(page) {
       .filter((a) => a.score >= 100)
       .sort((a, b) => b.score - a.score)[0];
     if (bestAct) {
-      await humanMouseClick(page, bestAct.x, bestAct.y, { radius: 2, tag: 'dy' });
-      console.log('DOUYIN_ACTIVITY_ASSOCIATED:', bestAct.text);
-      await humanPause(400, 700);
-    }
-  }
-}
-
-async function dismissResumeBanner(page) {
-  const dismissedBanner = await page.evaluate(() => {
-    const body = document.body?.innerText || '';
-    if (!/上次未发布的视频/.test(body)) return false;
-    const giveUp = Array.from(document.querySelectorAll('span, a, button, div')).find(
-      (el) => el.childElementCount === 0 && (el.innerText || '').replace(/\s+/g, '').trim() === '放弃' && el.offsetWidth > 0,
-    );
-    if (giveUp) {
-      giveUp.click();
-      return true;
-    }
-    return false;
-  });
-  if (dismissedBanner) {
-    console.log('[dy] 检测到上次暂存草稿横幅，已点击「放弃」开始新上传');
-    await humanPause(800, 1300);
-    await page.evaluate(() => {
-      const ok = Array.from(document.querySelectorAll('[role="dialog"] button, [class*="modal"] button, button')).find(
-        (b) => /^(确定|确认|放弃)$/.test((b.innerText || '').replace(/\s+/g, '').trim()) && b.offsetWidth > 0,
+      await human.clickWithScroll(
+        () =>
+          page.evaluate((target) => {
+            const hit = Array.from(document.querySelectorAll('div, span, button')).find(
+              (el) => !el.closest('.zone-container') && (el.innerText || '').replace(/\s+/g, ' ').trim() === target && el.offsetWidth > 0,
+            );
+            if (!hit) return null;
+            const r = hit.getBoundingClientRect();
+            return { x: r.left, y: r.top, width: r.width, height: r.height };
+          }, bestAct.text),
+        { kind: 'button', step: 'dy_pick_activity' },
       );
-      ok?.click();
-    });
-    await humanPause(800, 1300);
+      console.log('DOUYIN_ACTIVITY_ASSOCIATED:', bestAct.text);
+      await human.pause(400, 700);
+    }
   }
 }
 
-async function uploadDouyinVideoWithRetry(page, filePath) {
+async function dismissResumeBanner(page, human) {
+  const getGiveUpBox = () =>
+    page.evaluate(() => {
+      const body = document.body?.innerText || '';
+      if (!/上次未发布的视频/.test(body)) return null;
+      const giveUp = Array.from(document.querySelectorAll('span, a, button, div')).find(
+        (el) => el.childElementCount === 0 && (el.innerText || '').replace(/\s+/g, '').trim() === '放弃' && el.offsetWidth > 0,
+      );
+      if (!giveUp) return null;
+      const r = giveUp.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+    });
+
+  const clicked = await human.clickWithScroll(getGiveUpBox, { kind: 'button', step: 'dy_dismiss_resume_banner' });
+  if (clicked.ok) {
+    console.log('[dy] 检测到上次暂存草稿横幅，已拟人点击「放弃」开始新上传');
+    await human.pause(750, 1250);
+    const getConfirmBox = () =>
+      page.evaluate(() => {
+        const ok = Array.from(document.querySelectorAll('[role="dialog"] button, [class*="modal"] button, button')).find(
+          (b) => /^(确定|确认|放弃)$/.test((b.innerText || '').replace(/\s+/g, '').trim()) && b.offsetWidth > 0,
+        );
+        if (!ok) return null;
+        const r = ok.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      });
+    await human.clickWithScroll(getConfirmBox, { kind: 'button', step: 'dy_confirm_discard_banner' });
+    await human.pause(750, 1250);
+  }
+}
+
+async function uploadDouyinVideoWithRetry(page, human, filePath) {
   const maxAttempts = Number(process.env.DOUYIN_UPLOAD_RETRIES || 3);
   const uploadTimeoutMs = Number(process.env.DOUYIN_UPLOAD_TIMEOUT_MS || 600_000);
 
@@ -357,21 +587,14 @@ async function uploadDouyinVideoWithRetry(page, filePath) {
       console.warn(`[dy] 上传重试第 ${attempt}/${maxAttempts} 次（上次原因: ${lastReason}）...`);
       await page.goto('https://creator.douyin.com/creator-micro/content/upload', { waitUntil: 'load' }).catch(() => {});
       await suppressNativeFileDialog(page);
-      await humanPause(2500, 4200, '重试上传页加载', 'dy');
+      await human.pause(2400, 4100, '重试上传页加载');
     }
 
-    await dismissResumeBanner(page);
+    await dismissResumeBanner(page, human);
 
-    // Wait for a mounted video file input before setInputFiles
     let inputReady = false;
     for (let i = 0; i < 20; i++) {
-      inputReady = await page.evaluate(() => {
-        const inputs = Array.from(document.querySelectorAll('input[type="file"]'));
-        const vid = inputs.find((inp) => /video|\.mp4/i.test(inp.accept || '')) || inputs[0];
-        if (!vid) return false;
-        vid.id = 'dy-video-upload-target';
-        return true;
-      });
+      inputReady = await page.evaluate(() => document.querySelectorAll('input[type="file"]').length > 0);
       if (inputReady) break;
       await new Promise((r) => setTimeout(r, 800));
     }
@@ -380,10 +603,26 @@ async function uploadDouyinVideoWithRetry(page, filePath) {
       continue;
     }
 
-    await humanPause(1000, 2200, '选视频前', 'dy');
-    await page.setInputFiles('#dy-video-upload-target', filePath);
+    const attached = await human.attachFiles({
+      files: filePath,
+      readOnlyInputSelectors: [
+        'input[type="file"][accept*="video"]',
+        'input[type="file"][accept*=".mp4"]',
+        'input[type="file"]',
+      ],
+      getUploadTriggerBox: () =>
+        page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll('button, label, div')).find((el) =>
+            /点击上传|上传视频|拖拽视频/.test((el.innerText || '').trim()) && el.getBoundingClientRect().width > 60,
+          );
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      step: 'dy_upload_video',
+    });
+    console.log('[dy] upload attached via:', attached.via);
 
-    // Wait for transition to publish/post page or upload start (max 45s)
     let enteredPost = false;
     for (let w = 0; w < 30; w++) {
       const st = await page.evaluate(() => {
@@ -406,11 +645,10 @@ async function uploadDouyinVideoWithRetry(page, filePath) {
       await new Promise((r) => setTimeout(r, 1500));
     }
     if (!enteredPost) {
-      if (lastReason === 'unknown') lastReason = 'did not enter publish page after setInputFiles';
+      if (lastReason === 'unknown') lastReason = 'did not enter publish page after file attach';
       continue;
     }
 
-    // Wait for TRUE 100% upload completion & title input ready
     const startMs = Date.now();
     let ticks = 0;
     let settledTicks = 0;
@@ -479,74 +717,115 @@ async function uploadDouyinVideoWithRetry(page, filePath) {
   throw new Error(`DOUYIN_UPLOAD_FAILED: ${lastReason}`);
 }
 
-const task = await taskSpace('cp-douyin-' + Date.now(), { profileId: job.profileId });
-const page = task.page('p1');
+const spaceCtx = await openPublishTab({
+  spaceName: job.spaceName,
+  spaceId: job.spaceId,
+  profileId: job.profileId,
+  platform: 'douyin',
+});
+const { task, page, existingLabels } = spaceCtx;
+const telemetry = createTelemetryReporter({
+  platform: 'douyin',
+  mode,
+  spaceId: spaceCtx.spaceId,
+  spaceName: spaceCtx.spaceName,
+  pageLabel: spaceCtx.pageLabel,
+});
+const human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag: 'dy' });
+
+let handoffForUser = false;
 
 try {
   console.log('Navigating Douyin upload...');
   await page.goto('https://creator.douyin.com/creator-micro/content/upload', { waitUntil: 'load' });
   await suppressNativeFileDialog(page);
-  await humanPause(2500, 4500, '上传页加载', 'dy');
+  await human.pause(2400, 4200, '上传页加载');
+
+  const audit = await runRuntimeFingerprintProbe(page, { platform: 'douyin', profileId: job.profileId });
+  telemetry.setFingerprintAudit(audit);
+  telemetry.assertSafeToProceed({ allowRisk: job.allowFingerprintRisk, resultFile: job.resultFile });
 
   const curUrl = await page.url();
   console.log('Douyin URL:', curUrl);
   if (curUrl.includes('login') || curUrl.includes('passport')) {
     console.log('NEED_LOGIN_DOUYIN');
-    console.log(await page.snapshot());
+    handoffForUser = true;
+    telemetry.emitReport({ status: 'need_login', url: curUrl, draftBackedUp: false, resultFile: job.resultFile });
     throw new Error('NEED_LOGIN_DOUYIN');
   }
 
-  await uploadDouyinVideoWithRetry(page, videoPath);
-  await humanPause(2500, 4000, '上传处理', 'dy');
+  await uploadDouyinVideoWithRetry(page, human, videoPath);
+  await human.pause(2200, 3800, '上传处理');
 
-  await page.fill('input[placeholder*="填写作品标题"]', title);
-  await humanPause(800, 1800, '标题后', 'dy');
+  // 1) Humanized title fill (zero prototype value setter)
+  await human.fillInput(
+    () =>
+      page.evaluate(() => {
+        const inp = document.querySelector('input[placeholder*="填写作品标题"]');
+        if (!inp) return null;
+        const r = inp.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      }),
+    title,
+    { clearFirst: true, step: 'dy_fill_title' },
+  );
+  await human.pause(750, 1650, '标题后');
 
-  await humanClickSelector(page, '.zone-container.editor-kit-container', { tag: 'dy' });
-  await humanPause(200, 500);
-  await page.keyboard.press('Control+a');
-  await humanPause(150, 400);
-  await page.keyboard.press('Backspace');
-  await humanPause(500, 1000);
+  // 2) Focus description editor & write optional body
+  await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const ed = document.querySelector('.zone-container.editor-kit-container');
+        if (!ed) return null;
+        const r = ed.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      }),
+    { kind: 'input', step: 'dy_focus_desc' },
+  );
+  await human.pause(200, 450);
+  await human.clearFocused();
+  await human.pause(450, 900);
 
   if (bodyText) {
-    await humanInsertText(page, bodyText, { tag: 'dy' });
-    if (topics.length) await page.keyboard.press('Enter');
-    await humanPause(400, 800, '正文后', 'dy');
+    await human.insertText(bodyText);
+    if (topics.length) await human.pressKey('Enter');
+    await human.pause(400, 800, '正文后');
   }
 
-  // Topics stay on one line: "#a #b #c" with spaces only (no Enter / no linebreak; max 5).
+  // 3) Topics on one line (max 5)
   for (let i = 0; i < topics.length; i++) {
     const t = topics[i];
     console.log(`topic #${t}`);
-    const clickedTopicBtn = await page.evaluate(() => {
-      const btn = Array.from(document.querySelectorAll('*')).find(
-        (el) => el.children.length === 0 && el.innerText?.trim() === '#添加话题',
-      );
-      if (btn) {
-        btn.click();
-        return true;
-      }
-      return false;
-    });
-    if (!clickedTopicBtn) await page.keyboard.type('#');
-    await humanPause(350, 650, '话题输入前', 'dy');
-    await page.keyboard.insertText(t);
+    const clickedTopicBtn = await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll('*')).find(
+            (el) => el.children.length === 0 && el.innerText?.trim() === '#添加话题' && el.offsetWidth > 0,
+          );
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      { kind: 'button', step: 'dy_add_topic_btn' },
+    );
+    if (!clickedTopicBtn.ok) await human.typeAscii('#');
+    await human.pause(320, 620, '话题输入前');
+    await human.insertText(t);
 
-    const matched = await pickDouyinTopicSuggestion(page, t);
+    const matched = await pickDouyinTopicSuggestion(page, human, t);
     if (matched) {
       console.log(`[dy] DOUYIN_TOPIC_SUGGEST_PICKED: ${matched.text.replace(/\s+/g, ' ')}`);
-      await humanPause(250, 450);
+      await human.pause(250, 450);
     } else {
-      await page.keyboard.press('Escape');
-      await humanPause(150, 350);
+      await human.pressKey('Escape');
+      await human.pause(150, 350);
       const alreadyPresent = await page.evaluate((kw) => {
         const ed = document.querySelector('.zone-container.editor-kit-container');
         const txt = (ed?.innerText || '').replace(/\u00a0/g, ' ').trimEnd();
         return txt.endsWith(`#${kw}`) || txt.includes(`#${kw} `);
       }, t);
       if (!alreadyPresent) {
-        await page.keyboard.insertText(`#${t}`);
+        await human.insertText(`#${t}`);
       }
     }
 
@@ -556,27 +835,35 @@ try {
       return /\s$/.test(txt);
     });
     if (!endsWithSpace && (i < topics.length - 1 || !matched)) {
-      await page.keyboard.type(' ');
+      await human.pressKey('Space');
     }
-    await humanPause(450, 850, '话题间隔', 'dy');
+    await human.pause(420, 820, '话题间隔');
   }
 
   if (autoHotspot) {
     try {
-      await topUpRecommendedTopics(page, 5);
+      await topUpRecommendedTopics(page, human, 5);
     } catch (e) {
       console.warn('[dy] recommended topic top-up note:', String(e?.message || e).slice(0, 120));
     }
     try {
-      await associateDouyinHotspotAndActivity(page);
+      await associateDouyinHotspotAndActivity(page, human);
     } catch (e) {
       console.warn('[dy] hotspot/activity note:', String(e?.message || e).slice(0, 120));
     }
   }
 
+  if (coverVertical || coverHorizontal) {
+    try {
+      await uploadDouyinCovers(page, human, { vertical: coverVertical, horizontal: coverHorizontal });
+    } catch (e) {
+      console.warn('[dy] 自定义封面设置 note:', String(e?.message || e).slice(0, 140));
+    }
+  }
+
   if (job.aiGenerated === true) {
     try {
-      await declareDouyinAiGenerated(page);
+      await declareDouyinAiGenerated(page, { human });
     } catch (e) {
       console.warn('[dy] 自主声明 note:', String(e?.message || e).slice(0, 120));
     }
@@ -585,34 +872,156 @@ try {
   if (schedule) {
     try {
       console.log(`[dy] 设置定时发布: ${schedule.dateTimeStr}`);
-      const clickedRadio = await page.evaluate(() => {
-        const hit = Array.from(document.querySelectorAll('label, div, span')).find((el) =>
-          (el.innerText || '').trim() === '定时发布',
+      const radioClick = await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const hit = Array.from(document.querySelectorAll('label, div, span')).find(
+              (el) => (el.innerText || '').trim() === '定时发布' && el.offsetWidth > 0,
+            );
+            const target = hit?.closest('label, [class*="radio"]') || hit;
+            if (!target) return null;
+            const r = target.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'dy_schedule_radio' },
+      );
+      if (radioClick.ok) {
+        await human.pause(550, 950, '选择定时发布单选');
+        const openInp = await human.clickWithScroll(
+          () =>
+            page.evaluate(() => {
+              const inp = document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]');
+              if (!inp) return null;
+              const r = inp.getBoundingClientRect();
+              return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+            }),
+          { kind: 'input', step: 'dy_open_schedule_popover' },
         );
-        if (!hit) return false;
-        const target = hit.closest('label, [class*="radio"]') || hit;
-        target.scrollIntoView({ block: 'center' });
-        target.click();
-        return true;
-      });
-      if (clickedRadio) {
-        await humanPause(600, 1000, '选择定时发布单选', 'dy');
-        const setRes = await page.evaluate((targetTime) => {
-          const inp = document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]');
-          if (!inp) return { found: false };
-          inp.focus();
-          const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-          if (nativeSetter) nativeSetter.call(inp, targetTime);
-          else inp.value = targetTime;
-          inp.dispatchEvent(new Event('input', { bubbles: true }));
-          inp.dispatchEvent(new Event('change', { bubbles: true }));
-          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-          inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-          inp.blur();
-          return { found: true, val: inp.value };
-        }, schedule.dateTimeStr);
-        console.log('[dy] 定时发布设置结果:', JSON.stringify(setRes));
-        await humanPause(600, 1000, '完成定时发布输入', 'dy');
+        if (openInp.ok) {
+          await human.pause(550, 900, '打开抖音定时选择弹窗');
+          // Pick target day cell in Semi-UI calendar (skip disabled / out-of-month cells)
+          await human.clickWithScroll(
+            () =>
+              page.evaluate((dayStr) => {
+                const pop = document.querySelector('.semi-datepicker-popover, .semi-popover-content');
+                if (!pop) return null;
+                const cells = Array.from(pop.querySelectorAll('.semi-datepicker-day:not(.semi-datepicker-day-disabled):not(.semi-datepicker-day-prev-month):not(.semi-datepicker-day-next-month), td'));
+                const hit = cells.find((c) => {
+                  const cls = String(c.className || '');
+                  if (/disabled|prev|next|faded/i.test(cls)) return false;
+                  const r = c.getBoundingClientRect();
+                  return r.width > 12 && (c.innerText || '').trim() === dayStr;
+                });
+                if (!hit) return null;
+                const r = hit.getBoundingClientRect();
+                return { x: r.left, y: r.top, width: r.width, height: r.height };
+              }, String(schedule.day)),
+            { kind: 'button', step: 'dy_pick_schedule_day' },
+          );
+          await human.pause(350, 620);
+
+          // Switch to time wheel via `.semi-datepicker-switch-time`
+          const switchedTime = await human.clickWithScroll(
+            () =>
+              page.evaluate(() => {
+                const pop = document.querySelector('.semi-datepicker-popover, .semi-popover-content');
+                const tab = pop?.querySelector('.semi-datepicker-switch-time');
+                if (!tab) return null;
+                const r = tab.getBoundingClientRect();
+                return r.width > 15 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+              }),
+            { kind: 'button', step: 'dy_switch_schedule_time_tab' },
+          );
+          if (switchedTime.ok) {
+            await human.pause(550, 850, '切换抖音时间滚轮');
+            const hh = String(schedule.hour).padStart(2, '0');
+            const mm = String(schedule.minute).padStart(2, '0');
+            // Semi-UI `.semi-scrolllist-item-wheel` is a circular doubled wheel (48h / 120m):
+            // always pick a visible matching `li` inside the wheel box, or spin via `human.smoothWheel`
+            // in the shortest circular direction until a matching copy scrolls into view.
+            const pickWheel = async (colIdx, val, unit, period) => {
+              const targetNum = Number(val);
+              for (let attempt = 0; attempt < 16; attempt++) {
+                const st = await page.evaluate(
+                  ({ idx, v, u }) => {
+                    const pop = document.querySelector('.semi-datepicker-popover, .semi-popover-content');
+                    const col = pop?.querySelectorAll('.semi-scrolllist-item-wheel')?.[idx];
+                    if (!col) return null;
+                    const cr = col.getBoundingClientRect();
+                    const lis = Array.from(col.querySelectorAll('li'));
+                    const selEl = lis.find((li) => /selected/i.test(li.className || ''));
+                    const curNum = selEl ? Number((selEl.innerText || '').replace(/\D/g, '')) : NaN;
+                    const matches = lis
+                      .filter((li) => {
+                        const t = (li.innerText || '').trim();
+                        return t === v || t === `${v}${u}`;
+                      })
+                      .map((li) => {
+                        const r = li.getBoundingClientRect();
+                        return {
+                          x: r.left,
+                          y: r.top,
+                          width: r.width,
+                          height: r.height,
+                          selected: /selected/i.test(li.className || ''),
+                          inBox: r.width > 10 && r.top >= cr.top + 3 && r.bottom <= cr.bottom - 3,
+                          dist: Math.abs((r.top + r.bottom) / 2 - (cr.top + cr.bottom) / 2),
+                        };
+                      })
+                      .sort((a, b) => a.dist - b.dist);
+                    return {
+                      cr: { x: cr.left, y: cr.top, width: cr.width, height: cr.height },
+                      curNum: Number.isFinite(curNum) ? curNum : null,
+                      alreadySelected: matches.some((m) => m.selected),
+                      visibleHit: matches.find((m) => m.inBox) || null,
+                    };
+                  },
+                  { idx: colIdx, v: val, u: unit },
+                );
+                if (!st) break;
+                if (st.alreadySelected) break;
+                if (st.visibleHit) {
+                  await human.clickBox(st.visibleHit, { kind: 'button' });
+                  await human.pause(520, 780);
+                  continue;
+                }
+                const diff =
+                  st.curNum !== null
+                    ? ((targetNum - st.curNum + period + period / 2) % period) - period / 2
+                    : 6;
+                const stepPx = Math.sign(diff || 1) * Math.max(110, Math.min(Math.abs(diff) * 36, 240));
+                await human.smoothWheel(stepPx, { targetBox: st.cr });
+                await human.pause(520, 760);
+              }
+            };
+            await pickWheel(0, hh, '时', 24);
+            await pickWheel(1, mm, '分', 60);
+          }
+
+          // Click neutral 「发布时间」 label directly via clickBox (NEVER clickWithScroll while
+          // the Semi-UI wheel popover is open, or scrollToBox wheeling can spin the minute wheel!).
+          const closeBox = await page.evaluate(() => {
+            const lbl = Array.from(document.querySelectorAll('div, span, label')).find(
+              (el) => el.childElementCount <= 1 && /^发布时间/.test((el.innerText || '').trim()) && el.getBoundingClientRect().width > 20,
+            );
+            if (!lbl) return null;
+            const r = lbl.getBoundingClientRect();
+            return r.top >= 0 && r.bottom <= window.innerHeight
+              ? { x: r.left, y: r.top, width: r.width, height: r.height }
+              : null;
+          });
+          if (closeBox) {
+            await human.clickBox(closeBox, { kind: 'button' });
+          } else {
+            await human.pressKey('Escape');
+          }
+          await human.pause(450, 750);
+        }
+
+        const actualVal = await page.evaluate(
+          () => (document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]')?.value || '').trim(),
+        );
+        console.log('DOUYIN_SCHEDULE_SET:', actualVal || schedule.dateTimeStr);
       } else {
         console.warn('[dy] 未找到「定时发布」单选框');
       }
@@ -621,7 +1030,7 @@ try {
     }
   }
 
-  // Guard: never click 暂存离开 if video upload unexpectedly failed or is still in progress
+  // Guard: verify upload health before finalizing
   const preSaveHealth = await page.evaluate(() => {
     const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
     return {
@@ -630,10 +1039,10 @@ try {
     };
   });
   if (preSaveHealth.failed) {
-    throw new Error('DOUYIN_UPLOAD_FAILED_BEFORE_STASH');
+    throw new Error('DOUYIN_UPLOAD_FAILED_BEFORE_READY');
   }
   if (preSaveHealth.uploading) {
-    console.warn('[dy] 暂存前检测到仍在上传，追加等待完成...');
+    console.warn('[dy] 检测到仍在上传，追加等待完成...');
     for (let k = 0; k < 60; k++) {
       await new Promise((r) => setTimeout(r, 2000));
       const still = await page.evaluate(() => /取消上传|正在上传|上传中/.test(document.body?.innerText || ''));
@@ -641,72 +1050,104 @@ try {
     }
   }
 
-  await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-  await humanPause(1200, 2200, '点暂存离开前', 'dy');
-  await safeShot(page, path.join(shotDir, 'douyin_before_draft.png'), { fullPage: true });
+  // Seamless compatibility branch:
+  // Douyin has NO real multi-draft box (only single-slot overwrite stash that drops hotspot/activity/schedule).
+  // In `ready` mode, stay directly on `/content/publish` without clicking 「暂存离开」!
+  if (mode === 'ready') {
+    await human.scrollToTop();
+    await human.pause(500, 900, '回顶便于核对');
+    await safeShot(page, path.join(shotDir, 'douyin_ready_open.png'), { fullPage: true });
+    const finalUrl = await page.url();
+    console.log('DOUYIN_READY_OPEN_STOP_BEFORE_PUBLISH');
+    console.log('spaceId', task.spaceId);
+    telemetry.emitReport({
+      status: 'ready_open',
+      url: finalUrl,
+      draftBackedUp: false,
+      resultFile: job.resultFile,
+    });
+  } else {
+    // Classic `draft` mode: click 「暂存离开」 and verify resume banner
+    await human.scrollToBottom();
+    await human.pause(900, 1600, '点暂存离开前');
+    await safeShot(page, path.join(shotDir, 'douyin_before_draft.png'));
 
-  // Click「暂存离开」(never「发布」) so draft persists in /content/upload resume banner.
-  const draftClick = await page.evaluate(() => {
-    const labels = ['暂存离开', '存草稿', '保存草稿', '保存为草稿'];
-    const nodes = Array.from(document.querySelectorAll('button, [role="button"], span, div')).filter(
-      (el) => el.offsetWidth > 0 && el.offsetHeight > 0,
+    const draftClick = await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const labels = ['暂存离开', '存草稿', '保存草稿', '保存为草稿'];
+          const nodes = Array.from(document.querySelectorAll('button, [role="button"], span, div')).filter(
+            (el) => el.offsetWidth > 0 && el.offsetHeight > 0,
+          );
+          for (const lbl of labels) {
+            const hit = nodes
+              .filter((el) => (el.innerText || '').replace(/\s+/g, '').trim() === lbl)
+              .sort((a, b) => a.childElementCount - b.childElementCount)[0];
+            if (hit) {
+              const target = hit.closest('button, [role="button"]') || hit;
+              const r = target.getBoundingClientRect();
+              return { x: r.left, y: r.top, width: r.width, height: r.height };
+            }
+          }
+          return null;
+        }),
+      { kind: 'button', step: 'dy_click_stash_leave' },
     );
-    for (const lbl of labels) {
-      const hit = nodes
-        .filter((el) => (el.innerText || '').replace(/\s+/g, '').trim() === lbl)
-        .sort((a, b) => a.childElementCount - b.childElementCount)[0];
-      if (hit) {
-        const target = hit.closest('button, [role="button"]') || hit;
-        target.scrollIntoView({ block: 'center' });
-        target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-        target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        target.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
-        target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-        target.click();
-        return { ok: true, label: lbl };
+    console.log('暂存离开点击:', JSON.stringify(draftClick));
+    if (!draftClick.ok) throw new Error('DOUYIN_NO_STASH_LEAVE_BUTTON');
+
+    await human.pause(1800, 3000, '等待暂存确认');
+    await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const ok = Array.from(
+            document.querySelectorAll('[class*="modal"] button, [role="dialog"] button, button'),
+          ).find((b) => {
+            const t = (b.innerText || '').replace(/\s+/g, '').trim();
+            return (t === '确定' || t === '确认' || t === '暂存离开' || t === '保存') && b.offsetWidth > 0;
+          });
+          if (!ok) return null;
+          const r = ok.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      { kind: 'button', step: 'dy_confirm_stash_modal' },
+    );
+
+    let draftSaved = false;
+    for (let w = 0; w < 15; w++) {
+      await new Promise((r) => setTimeout(r, 800));
+      const st = await page.evaluate(() => {
+        const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
+        return {
+          url: location.href,
+          hasResumeBanner: /上次未发布的视频|继续编辑/.test(body),
+        };
+      });
+      if (st.hasResumeBanner) {
+        draftSaved = true;
+        break;
+      }
+      if (!st.url.includes('/content/upload') && !st.url.includes('/content/publish')) {
+        break;
       }
     }
-    return { ok: false };
-  });
-  console.log('暂存离开点击:', JSON.stringify(draftClick));
-  if (!draftClick.ok) throw new Error('DOUYIN_NO_STASH_LEAVE_BUTTON');
-
-  await humanPause(2000, 3500, '等待暂存确认', 'dy');
-  await page.evaluate(() => {
-    const ok = Array.from(
-      document.querySelectorAll('[class*="modal"] button, [role="dialog"] button, button'),
-    ).find((b) => {
-      const t = (b.innerText || '').replace(/\s+/g, '').trim();
-      return (t === '确定' || t === '确认' || t === '暂存离开' || t === '保存') && b.offsetWidth > 0;
+    await safeShot(page, path.join(shotDir, 'douyin_after_draft.png'));
+    console.log(draftSaved ? 'DOUYIN_DRAFT_SAVED' : 'DOUYIN_DRAFT_UNCONFIRMED_CHECK_UPLOAD_BANNER');
+    console.log('DOUYIN_STAGED_STOP_BEFORE_PUBLISH');
+    console.log('spaceId', task.spaceId);
+    telemetry.emitReport({
+      status: draftSaved ? 'draft_saved' : 'draft_unconfirmed',
+      url: await page.url(),
+      draftBackedUp: draftSaved,
+      resultFile: job.resultFile,
     });
-    ok?.click();
-  });
-
-  // Verify redirect to /content/upload showing「你还有上次未发布的视频，是否继续编辑？」
-  let draftSaved = false;
-  for (let w = 0; w < 15; w++) {
-    await new Promise((r) => setTimeout(r, 800));
-    const st = await page.evaluate(() => {
-      const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
-      return {
-        url: location.href,
-        hasResumeBanner: /上次未发布的视频|继续编辑/.test(body),
-      };
-    });
-    if (st.hasResumeBanner) {
-      draftSaved = true;
-      break;
-    }
-    // Still on publish form — keep waiting; only treat upload URL without banner as soft miss after loop.
-    if (!st.url.includes('/content/upload') && !st.url.includes('/content/publish')) {
-      break;
-    }
   }
-  await safeShot(page, path.join(shotDir, 'douyin_after_draft.png'));
-  console.log(draftSaved ? 'DOUYIN_DRAFT_SAVED' : 'DOUYIN_DRAFT_UNCONFIRMED_CHECK_UPLOAD_BANNER');
-  // Always emitted after a successful「暂存离开」click (never「发布」).
-  console.log('DOUYIN_STAGED_STOP_BEFORE_PUBLISH');
-  console.log('spaceId', task.spaceId);
 } finally {
-  await task.finish({ keep: job.keepOpen ? [page.label || 'p1'] : [] });
+  await finalizePublishTab({
+    task,
+    page,
+    keepCurrent: mode === 'ready' || Boolean(job.keepOpen),
+    existingLabels,
+    handoffForUser,
+  });
 }

@@ -1,13 +1,22 @@
 /**
- * B站存草稿（清理残留标签 + 填标签 + 自动选推荐标签/参与话题活动）。
- * job: profileId, video, title, topics[], cover?, hotspot?, activity?, autoHotspot?, shotDir?
+ * B站发布适配（有真草稿箱平台 · 无感兼容）：
+ * - Step A（通用）：上传视频 → CloakBrowser 级拟人填标题/分区/标签/封面/参与话题/推荐标签/创作声明/定时 → 点击「存草稿」安全落库。
+ * - Step B（mode=ready 默认）：自动进入草稿箱定位刚存草稿 → 点击「编辑」重开投稿页 → 校验/补填定时 → 保留投稿页移交用户核对并点击「立即投稿」。
+ * - mode=draft：存草稿后按 keepOpen 决定关闭或留页。
  */
-import fs from 'fs';
-import os from 'os';
-import path from 'path';
-import { execFileSync } from 'child_process';
-import { humanPause, humanMouseClick } from '../lib/pace.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { loadJob, abs } from '../lib/load_job.mjs';
+import { createHumanSession } from '../lib/human_ego.mjs';
+import {
+  openPublishTab,
+  finalizePublishTab,
+  snapshotSpaceTabs,
+  adoptNewTabIfOpened,
+} from '../lib/space_manager.mjs';
+import { runRuntimeFingerprintProbe, createTelemetryReporter } from '../lib/fingerprint_guard.mjs';
 import {
   resolveShotDir,
   safeShot,
@@ -70,41 +79,41 @@ function inferBilibiliPartition(title = '', tags = []) {
   if (/动画|动漫|番剧|二次元|短剧|漫剧|手绘/.test(combined)) {
     return '动画';
   }
-  if (/科普|原理|为什么|揭秘|冷知识|物理|化学|生物|地理|历史|经济|财金|法律|常识|机制/.test(combined)) {
-    return '知识';
-  }
   return '知识';
 }
 
 const { job } = loadJob();
+const mode = job.mode || 'ready';
 const videoPath = abs(job.video);
 const coverPath = job.cover ? abs(job.cover) : null;
+const coverHorizontalPath = job.coverHorizontal ? abs(job.coverHorizontal) : null;
+const coverVerticalPath = job.coverVertical ? abs(job.coverVertical) : null;
 const title = job.title;
 const autoHotspot = job.autoHotspot !== false;
 const allTags = normalizeTopics(job.topics);
-// Use up to 10 explicit tags directly; if < 10 and autoHotspot is on, recommended tags top up remaining slots to 10.
 const tags = allTags.slice(0, 10);
 const hotspotKeywords = deriveHotspotKeywords(job);
 const shotDir = resolveShotDir(job);
 const schedule = parseScheduleTime(job.scheduleTime);
 if (!videoPath || !title) throw new Error('job 需要 video + title');
 
-async function clearExistingTags(page) {
+async function clearExistingTags(page, human) {
   for (let i = 0; i < 15; i++) {
-    const removed = await page.evaluate(() => {
-      const first = document.querySelector('.label-item-v2-container');
-      if (!first) return false;
-      const closeBtn = first.querySelector('.icon-close, [class*="close"], svg, i') || first;
-      closeBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      closeBtn.click?.();
-      return true;
-    });
-    if (!removed) break;
-    await humanPause(150, 280);
+    const getCloseBox = () =>
+      page.evaluate(() => {
+        const first = document.querySelector('.label-item-v2-container');
+        if (!first) return null;
+        const closeBtn = first.querySelector('.icon-close, [class*="close"], svg, i') || first;
+        const r = closeBtn.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      });
+    const res = await human.clickWithScroll(getCloseBox, { kind: 'button', step: 'bili_remove_stale_tag' });
+    if (!res.ok) break;
+    await human.pause(140, 260);
   }
 }
 
-async function addBilibiliRecommendedTags(page) {
+async function addBilibiliRecommendedTags(page, human) {
   const info = await page.evaluate(() => {
     const existing = Array.from(document.querySelectorAll('.label-item-v2-container'))
       .map((el) => (el.innerText || '').replace(/[×x]/g, '').trim())
@@ -148,13 +157,9 @@ async function addBilibiliRecommendedTags(page) {
       if (seenText.has(key)) continue;
       seenText.add(key);
       const r = p.getBoundingClientRect();
-      uniquePills.push({ text: t, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+      uniquePills.push({ text: t, x: r.left, y: r.top, width: r.width, height: r.height });
     }
-    return {
-      existing,
-      remain,
-      pills: uniquePills.slice(0, 20),
-    };
+    return { existing, remain, pills: uniquePills.slice(0, 20) };
   });
 
   if (!info.remain || !info.pills.length) return;
@@ -171,15 +176,29 @@ async function addBilibiliRecommendedTags(page) {
 
   const picked = [];
   const pickedSet = new Set();
-  const limit = info.remain;
   for (const pill of ranked) {
-    if (picked.length >= limit) break;
+    if (picked.length >= info.remain) break;
     const key = pill.text.toLowerCase();
     if (pickedSet.has(key)) continue;
     pickedSet.add(key);
-    await humanMouseClick(page, pill.x, pill.y, { radius: 3, tag: 'bili' });
+    await human.clickWithScroll(
+      () =>
+        page.evaluate((txt) => {
+          const recLbl = Array.from(document.querySelectorAll('div, span, p')).find(
+            (el) => el.childElementCount === 0 && /^推荐标签[:：]?$/.test((el.innerText || '').trim()),
+          );
+          const row = recLbl?.parentElement;
+          const hit = Array.from(row?.querySelectorAll('div, span, button') || []).find(
+            (el) => el.childElementCount <= 1 && (el.innerText || '').replace(/\s+/g, ' ').trim() === txt,
+          );
+          if (!hit) return null;
+          const r = hit.getBoundingClientRect();
+          return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+        }, pill.text),
+      { kind: 'button', step: 'bili_rec_tag' },
+    );
     picked.push(pill.text);
-    await humanPause(300, 550);
+    await human.pause(280, 520);
   }
   if (picked.length) {
     console.log('BILIBILI_RECOMMENDED_TAGS_ADDED:', picked.join(', '));
@@ -192,11 +211,15 @@ async function readVisibleTopicPills(page) {
       (el) => el.childElementCount === 0 && /^参与话题[:：]?$/.test((el.innerText || '').trim()),
     );
     if (!lbl) return { found: false, pills: [], searchMore: null };
-    lbl.scrollIntoView({ block: 'center' });
     let row = lbl.parentElement;
     for (let d = 0; d < 2 && row; d++) {
       const more = Array.from(row.querySelectorAll('a, span, div, button')).find(
-        (el) => /搜索更多话题/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
+        (el) =>
+          el.childElementCount <= 1 &&
+          (el.innerText || '').replace(/\s+/g, '').trim().length <= 14 &&
+          /搜索更多话题/.test((el.innerText || '').trim()) &&
+          el.offsetWidth > 0 &&
+          el.offsetWidth < 260,
       );
       const nodes = Array.from(row.querySelectorAll('div, span, button')).filter((el) => {
         if (el === lbl || el === more) return false;
@@ -204,26 +227,24 @@ async function readVisibleTopicPills(page) {
         if (r.width <= 30 || r.height <= 18 || r.height > 48) return false;
         const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
         if (!t || /^参与话题/.test(t) || /搜索更多话题/.test(t)) return false;
-        // Prefer the topic pill container itself (has child spans `#` + name + optional `活动`, OR leaf text starting with `#`)
         const cls = String(el.className || '');
         return el.childElementCount <= 4 && (/topic|tag|pill|item/.test(cls) || t.startsWith('#'));
       });
-      // Deduplicate nested containers by picking smallest parent or non-overlapping centers
       const pills = [];
       const seenText = new Set();
       for (const el of nodes) {
         const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-        if (seenText.has(t)) continue;
-        // Skip wrapper divs that contain multiple `#` pills
-        if ((t.match(/#/g) || []).length > 1) continue;
+        if (seenText.has(t) || (t.match(/#/g) || []).length > 1) continue;
         seenText.add(t);
         const r = el.getBoundingClientRect();
         const cls = String(el.className || '');
         pills.push({
           text: t,
           selected: /active|checked|selected/.test(cls),
-          x: r.left + r.width / 2,
-          y: r.top + r.height / 2,
+          x: r.left,
+          y: r.top,
+          width: r.width,
+          height: r.height,
         });
       }
       if (pills.length || more) {
@@ -231,7 +252,7 @@ async function readVisibleTopicPills(page) {
         return {
           found: true,
           pills: pills.slice(0, 15),
-          searchMore: mr && mr.width > 0 ? { x: mr.left + mr.width / 2, y: mr.top + mr.height / 2 } : null,
+          searchMore: mr && mr.width > 0 ? { x: mr.left, y: mr.top, width: mr.width, height: mr.height } : null,
         };
       }
       row = row.parentElement;
@@ -240,7 +261,18 @@ async function readVisibleTopicPills(page) {
   });
 }
 
-async function associateBilibiliActivityTopic(page) {
+async function associateBilibiliActivityTopic(page, human) {
+  await human.scrollToBox(() =>
+    page.evaluate(() => {
+      const lbl = Array.from(document.querySelectorAll('div, span, p, label')).find(
+        (el) => el.childElementCount === 0 && /^参与话题[:：]?$/.test((el.innerText || '').trim()),
+      );
+      if (!lbl) return null;
+      const r = lbl.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+    }),
+  );
+
   const initial = await readVisibleTopicPills(page);
   if (!initial.found) {
     console.log('[bili] 参与话题 section not found on form');
@@ -251,55 +283,54 @@ async function associateBilibiliActivityTopic(page) {
     return;
   }
 
-  // 1) Direct specific match among visible 参与话题 pills
   const directMatch = initial.pills
     .map((p, idx) => ({ ...p, idx, score: scoreCandidateMatch(p.text, hotspotKeywords) }))
     .filter((p) => p.score >= 500)
     .sort((a, b) => b.score - a.score)[0];
   if (directMatch) {
-    await humanMouseClick(page, directMatch.x, directMatch.y, { radius: 3, tag: 'bili' });
+    await human.clickBox(directMatch, { kind: 'button' });
     console.log('BILIBILI_ACTIVITY_TOPIC_ASSOCIATED:', directMatch.text);
-    await humanPause(400, 700);
+    await human.pause(400, 700);
     return;
   }
 
-  // 2) Try「搜索更多话题」modal for exact/related topic
   let selectedViaSearch = false;
   if (initial.searchMore) {
-    await humanMouseClick(page, initial.searchMore.x, initial.searchMore.y, { radius: 3, tag: 'bili' });
-    await humanPause(900, 1400, '打开搜索更多话题', 'bili');
+    const clickedMore = await human.clickWithScroll(
+      () => readVisibleTopicPills(page).then((r) => r.searchMore || null),
+      { kind: 'button', step: 'bili_open_search_more_topics' },
+    );
+    if (clickedMore.ok) {
+      await human.pause(850, 1350, '打开搜索更多话题');
+    }
 
-    for (const kw of hotspotKeywords.slice(0, 3)) {
-      const inpBox = await page.evaluate(() => {
-        const inp = Array.from(
-          document.querySelectorAll(
-            'input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"])',
-          ),
-        ).find((el) => {
-          const r = el.getBoundingClientRect();
-          const ph = el.getAttribute('placeholder') || '';
-          return (
-            r.width > 50 &&
-            r.height > 14 &&
-            ph !== '请输入稿件标题' &&
-            ph !== '按回车键Enter创建标签' &&
-            (/话题|搜索|查找/.test(ph) ||
-              el.closest('.bcc-dialog, [class*="modal"], [class*="topic"], [class*="popover"], [class*="dialog"]'))
-          );
+    for (const kw of clickedMore.ok ? hotspotKeywords.slice(0, 3) : []) {
+      const getSearchInput = () =>
+        page.evaluate(() => {
+          const inp = Array.from(
+            document.querySelectorAll(
+              'input:not([type="file"]):not([type="checkbox"]):not([type="radio"]):not([type="hidden"])',
+            ),
+          ).find((el) => {
+            const r = el.getBoundingClientRect();
+            const ph = el.getAttribute('placeholder') || '';
+            return (
+              r.width > 50 &&
+              r.height > 14 &&
+              ph !== '请输入稿件标题' &&
+              ph !== '按回车键Enter创建标签' &&
+              (/话题|搜索|查找/.test(ph) ||
+                el.closest('.bcc-dialog, [class*="modal"], [class*="topic"], [class*="popover"], [class*="dialog"]'))
+            );
+          });
+          if (!inp) return null;
+          const r = inp.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
         });
-        if (!inp) return null;
-        const r = inp.getBoundingClientRect();
-        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-      });
-      if (!inpBox) break;
 
-      await humanMouseClick(page, inpBox.x, inpBox.y, { radius: 2, tag: 'bili' });
-      await humanPause(200, 350);
-      await page.keyboard.press('Control+a');
-      await humanPause(100, 200);
-      await page.keyboard.press('Backspace');
-      await page.keyboard.insertText(kw);
-      await humanPause(1100, 1600, `搜索B站话题 ${kw}`, 'bili');
+      const filled = await human.fillInput(getSearchInput, kw, { clearFirst: true, step: 'bili_topic_search' });
+      if (!filled.ok) break;
+      await human.pause(1050, 1550, `搜索B站话题 ${kw}`);
 
       const searchItems = await page.evaluate(() => {
         const dialog = document.querySelector('.bcc-dialog, [class*="topic"][class*="dialog"], [class*="topic"][class*="modal"], [class*="popover"]');
@@ -323,7 +354,7 @@ async function associateBilibiliActivityTopic(page) {
           if (seen.has(t)) continue;
           seen.add(t);
           const r = el.getBoundingClientRect();
-          out.push({ text: t, x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          out.push({ text: t, x: r.left, y: r.top, width: r.width, height: r.height });
         }
         return out.slice(0, 15);
       });
@@ -334,36 +365,60 @@ async function associateBilibiliActivityTopic(page) {
           .filter((it) => it.score >= 100)
           .sort((a, b) => b.score - a.score);
         if (ranked[0]) {
-          await humanMouseClick(page, ranked[0].x, ranked[0].y, { radius: 3, tag: 'bili' });
-          await humanPause(500, 800);
-          // Click dialog primary confirm button if modal stays open
-          await page.evaluate(() => {
-            const dlg = document.querySelector('.bcc-dialog, [class*="topic"][class*="dialog"], [class*="modal"]');
-            const ok = Array.from(dlg?.querySelectorAll('button, [role="button"]') || []).find((b) =>
-              /^(确定|确认|选择|完成)$/.test((b.innerText || '').replace(/\s+/g, '').trim()),
-            );
-            ok?.click();
-          });
+          await human.clickBox(ranked[0], { kind: 'button' });
+          await human.pause(450, 750);
+          await human.clickWithScroll(
+            () =>
+              page.evaluate(() => {
+                const dlg = document.querySelector('.bcc-dialog, [class*="topic"][class*="dialog"], [class*="modal"]');
+                const ok = Array.from(dlg?.querySelectorAll('button, [role="button"]') || []).find((b) =>
+                  /^(确定|确认|选择|完成)$/.test((b.innerText || '').replace(/\s+/g, '').trim()),
+                );
+                if (!ok) return null;
+                const r = ok.getBoundingClientRect();
+                return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+              }),
+            { kind: 'button', step: 'bili_topic_dialog_ok' },
+          );
           selectedViaSearch = true;
           console.log('BILIBILI_ACTIVITY_TOPIC_ASSOCIATED:', `${ranked[0].text} (search:${kw})`);
-          await humanPause(500, 800);
+          await human.pause(450, 750);
           break;
         }
       }
     }
 
-    if (!selectedViaSearch) {
-      // Close topic search modal cleanly before falling back to visible pills
-      await page.evaluate(() => {
-        const closeBtn = document.querySelector('.bcc-dialog__close, [class*="topic"] [class*="close"], .bcc-dialog .icon-close');
-        closeBtn?.click();
-      });
-      await page.keyboard.press('Escape');
-      await humanPause(500, 800);
+    if (clickedMore.ok && !selectedViaSearch) {
+      await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const dlg = Array.from(
+              document.querySelectorAll('.bcc-dialog, .bcc-dialog__wrap, [class*="topic"][class*="dialog"], [class*="modal"], [role="dialog"]'),
+            ).find((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 240 && r.height > 160 && /参与话题/.test(el.innerText || '');
+            });
+            const cancelBtn = dlg
+              ? Array.from(dlg.querySelectorAll('button, [role="button"], .bcc-button, .button, span, div')).find((b) => {
+                  const t = (b.innerText || '').replace(/\s+/g, '').trim();
+                  const r = b.getBoundingClientRect();
+                  return t === '取消' && b.childElementCount <= 1 && r.width > 20 && r.height > 16;
+                })
+              : null;
+            const target =
+              cancelBtn ||
+              dlg?.querySelector('.bcc-dialog__close, [class*="close"], .icon-close') ||
+              document.querySelector('.bcc-dialog__close, [class*="topic"] [class*="close"], .bcc-dialog .icon-close');
+            if (!target) return null;
+            const r = target.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'bili_close_topic_modal' },
+      );
+      await human.pause(550, 850, '关闭参与话题弹窗');
     }
   }
 
-  // 3) Fallback: click best-scoring visible 参与话题 (活动) pill only when relevant or explicit
   if (!selectedViaSearch && initial.pills.length) {
     const explicitActivity = Boolean(job.activity && String(job.activity).trim());
     const rankedVisible = initial.pills
@@ -375,17 +430,361 @@ async function associateBilibiliActivityTopic(page) {
       .sort((a, b) => b.score - a.score || a.idx - b.idx);
     const pick = rankedVisible[0];
     if (pick && (pick.score >= 100 || explicitActivity)) {
-      await humanMouseClick(page, pick.x, pick.y, { radius: 3, tag: 'bili' });
+      await human.clickBox(pick, { kind: 'button' });
       console.log('BILIBILI_ACTIVITY_TOPIC_ASSOCIATED:', pick.text);
-      await humanPause(400, 700);
-    } else {
-      console.log('[bili] 参与话题 无相关候选，跳过无关活动');
+      await human.pause(400, 700);
     }
   }
 }
 
-const task = await taskSpace('cp-bili-' + Date.now(), { profileId: job.profileId });
-const page = task.page('p1');
+async function applyBilibiliSchedule(page, human, sched) {
+  if (!sched) return;
+  try {
+    console.log(`[bili] 设置定时发布: ${sched.dateTimeStr}`);
+    const swState = await page.evaluate(() => {
+      const sw = document.querySelector('.time-container .switch-container');
+      if (!sw) return { ok: false };
+      const isActive = /\b(on|active|checked)\b/.test(sw.className) || sw.className.includes('switch-container-active');
+      const r = sw.getBoundingClientRect();
+      return { ok: true, isActive, box: { x: r.left, y: r.top, width: r.width, height: r.height } };
+    });
+    if (swState.ok && !swState.isActive) {
+      await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const sw = document.querySelector('.time-container .switch-container');
+            if (!sw) return null;
+            const r = sw.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'bili_schedule_toggle' },
+      );
+      await human.pause(750, 1250, '开启定时开关后');
+    }
+
+    const curDateText = await page.evaluate(() => (document.querySelector('.date-picker-date')?.innerText || '').trim());
+    if (curDateText !== sched.dateStr) {
+      const dateClicked = await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const btn = document.querySelector('.date-picker-date');
+            if (!btn) return null;
+            const r = btn.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'bili_open_date_panel' },
+      );
+      if (dateClicked.ok) {
+        await human.pause(550, 900, '打开日期面板');
+        await human.clickWithScroll(
+          () =>
+            page.evaluate((targetDay) => {
+              const cells = Array.from(
+                document.querySelectorAll('.date-picker-container .date-wrp > div, .date-picker-container .date-wrp span, .date-picker-container [class*="date-item"], .date-picker-container li'),
+              );
+              const hit =
+                cells.find(
+                  (c) =>
+                    (c.innerText || '').trim() === String(targetDay) &&
+                    !c.className.includes('disabled') &&
+                    !c.className.includes('prev') &&
+                    !c.className.includes('next'),
+                ) ||
+                Array.from(document.querySelectorAll('.date-picker-container *')).find(
+                  (c) => c.children.length === 0 && (c.innerText || '').trim() === String(targetDay) && !c.className.includes('disabled'),
+                );
+              if (!hit) return null;
+              const r = hit.getBoundingClientRect();
+              return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+            }, sched.day),
+          { kind: 'button', step: 'bili_pick_day' },
+        );
+        await human.pause(550, 900, '选定日期后');
+      }
+    }
+
+    const timeClicked = await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const btn = document.querySelector('.date-picker-timer');
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+        }),
+      { kind: 'button', step: 'bili_open_time_panel' },
+    );
+    if (timeClicked.ok) {
+      await human.pause(550, 900, '打开时间面板');
+      const targetHourStr = String(sched.hour).padStart(2, '0');
+      // Bilibili minutes are 5-minute steps (00, 05, 10, ..., 55)
+      const snappedMin = Math.min(55, Math.round(sched.minute / 5) * 5);
+      const targetMinStr = String(snappedMin).padStart(2, '0');
+      await human.clickWithScroll(
+        () =>
+          page.evaluate((wantH) => {
+            const cols = Array.from(document.querySelectorAll('.time-picker-panel-select-wrp'));
+            const hourCol = cols[0];
+            if (!hourCol) return null;
+            const cr = hourCol.getBoundingClientRect();
+            const hit = Array.from(hourCol.children).find(
+              (el) => (el.innerText || '').trim() === wantH || (el.innerText || '').trim() === String(Number(wantH)),
+            );
+            if (!hit) return null;
+            const r = hit.getBoundingClientRect();
+            const clippedVert = r.top < cr.top - 1 || r.bottom > cr.bottom + 1;
+            return r.width > 0
+              ? {
+                  x: r.left,
+                  y: r.top,
+                  width: r.width,
+                  height: r.height,
+                  containerBox: clippedVert && cr.width > 20 ? { x: cr.left, y: cr.top, width: cr.width, height: cr.height } : null,
+                }
+              : null;
+          }, targetHourStr),
+        { kind: 'button', step: 'bili_pick_hour' },
+      );
+      await human.pause(350, 620);
+      await human.clickWithScroll(
+        () =>
+          page.evaluate((wantM) => {
+            const cols = Array.from(document.querySelectorAll('.time-picker-panel-select-wrp'));
+            const minCol = cols[1];
+            if (!minCol) return null;
+            const cr = minCol.getBoundingClientRect();
+            const hit = Array.from(minCol.children).find(
+              (el) => (el.innerText || '').trim() === wantM || (el.innerText || '').trim() === String(Number(wantM)),
+            );
+            if (!hit) return null;
+            const r = hit.getBoundingClientRect();
+            const clippedVert = r.top < cr.top - 1 || r.bottom > cr.bottom + 1;
+            return r.width > 0
+              ? {
+                  x: r.left,
+                  y: r.top,
+                  width: r.width,
+                  height: r.height,
+                  containerBox: clippedVert && cr.width > 20 ? { x: cr.left, y: cr.top, width: cr.width, height: cr.height } : null,
+                }
+              : null;
+          }, targetMinStr),
+        { kind: 'button', step: 'bili_pick_minute' },
+      );
+      await human.pause(450, 800, '选定时间后');
+    }
+
+    // Click neutral label to close timer popover cleanly
+    await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const lbl = Array.from(document.querySelectorAll('.section-title-content-main, h3')).find(
+            (el) => (el.innerText || '').trim() === '定时发布',
+          );
+          if (!lbl) return null;
+          const r = lbl.getBoundingClientRect();
+          return r.width > 10 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+        }),
+      { kind: 'button', step: 'bili_close_time_panel' },
+    );
+    await human.pause(350, 650);
+    const verified = await page.evaluate(() => ({
+      date: (document.querySelector('.date-picker-date')?.innerText || '').trim(),
+      time: (document.querySelector('.date-picker-timer')?.innerText || '').trim(),
+    }));
+    console.log('BILIBILI_SCHEDULE_SET:', `${verified.date} ${verified.time}`);
+  } catch (e) {
+    console.warn('[bili] 设置定时发布异常:', String(e?.message || e).slice(0, 120));
+  }
+}
+
+async function ensureBilibiliSelfMadeType(page, human) {
+  try {
+    // Layout A (classic): top-level 类型 -> 自制 radio
+    const classicState = await page.evaluate(() => {
+      const radio = Array.from(document.querySelectorAll('.check-radio-v2-container, [class*="radio"]')).find(
+        (el) => (el.innerText || '').replace(/\s+/g, '').trim() === '自制' && el.getBoundingClientRect().width > 0,
+      );
+      if (!radio) return { found: false };
+      const checked =
+        /active|checked|selected/i.test(radio.className) ||
+        Boolean(radio.querySelector('input:checked, [class*="active"], [class*="checked"]'));
+      const r = radio.getBoundingClientRect();
+      return { found: true, checked, x: r.left, y: r.top, width: r.width, height: r.height };
+    });
+    if (classicState.found) {
+      if (!classicState.checked) {
+        await human.clickWithScroll(
+          () => Promise.resolve(classicState),
+          { kind: 'button', step: 'bili_select_self_made' },
+        );
+        await human.pause(450, 750);
+      }
+      console.log('BILIBILI_TYPE_SELF_MADE_VERIFIED (classic)');
+      return true;
+    }
+
+    // Layout B (2026 UI): Bilibili merged 自制/转载 into required 「* 创作声明」
+    // (only「内容为转载」is repost;「含AI生成内容」/「内容无需标注」etc. are all 自制).
+    const readStatement = () =>
+      page.evaluate(() => {
+        const container = document.querySelector('.creation-statement-container');
+        if (!container) return { found: false };
+        const inp = container.querySelector('.bcc-select-input-inner');
+        const wrap = container.querySelector('.bcc-select-input-wrap') || container.querySelector('.bcc-select');
+        const val = (inp?.value || '').trim();
+        const r = wrap ? wrap.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+        return {
+          found: r.width > 0 && r.height > 0,
+          val,
+          x: r.left,
+          y: r.top,
+          width: r.width,
+          height: r.height,
+        };
+      });
+
+    const stmt = await readStatement();
+    if (stmt.found) {
+      if (stmt.val && !/转载/.test(stmt.val)) {
+        console.log(`BILIBILI_TYPE_SELF_MADE_VERIFIED (2026_statement: ${stmt.val})`);
+        return true;
+      }
+      // Empty or set to 转载 -> choose 「内容无需标注」(self-made default when AI not declared)
+      await human.clickWithScroll(readStatement, { kind: 'button', step: 'bili_open_stmt_for_self_made' });
+      await human.pause(550, 900, '展开创作声明确认自制');
+      const picked = await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const list = document.querySelector('.creation-statement-container .bcc-select-option-list') || document;
+            const hit = Array.from(list.querySelectorAll('li.bcc-option, .bcc-option')).find(
+              (el) => (el.innerText || '').replace(/\s+/g, '').trim() === '内容无需标注',
+            );
+            if (!hit) return null;
+            const r = hit.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'bili_pick_self_made_default' },
+      );
+      if (picked.ok) {
+        await human.pause(500, 850);
+        const after = await readStatement();
+        console.log(`BILIBILI_TYPE_SELF_MADE_VERIFIED (2026_statement: ${after.val || '内容无需标注'})`);
+        return true;
+      }
+    }
+    console.log('[bili] 自制类型控件当前表单默认隐藏或已是自制');
+    return false;
+  } catch (e) {
+    console.warn('[bili] 自制类型校验 note:', String(e?.message || e).slice(0, 100));
+    return false;
+  }
+}
+
+async function reopenBilibiliDraftForReady(task, page, human, expectTitle) {
+  console.log('[bili] mode=ready: 正在打开B站草稿箱 (?group=draft) 并重新进入刚存草稿编辑页...');
+  await page
+    .goto('https://member.bilibili.com/platform/upload-manager/article?group=draft&page=1', {
+      waitUntil: 'domcontentloaded',
+      timeout: 60000,
+    })
+    .catch(() => {});
+  await human.pause(2600, 4000, '进入B站草稿箱列表');
+
+  const needle = String(expectTitle || '').trim().slice(0, 16);
+  const rowBox = await human.scrollToBox(() =>
+    page.evaluate((n) => {
+      const links = Array.from(document.querySelectorAll('a[href*="type=draft&draftId="]')).filter(
+        (a) => a.getBoundingClientRect().width > 20 && !(a.className || '').includes('bcc-cmadc-btn'),
+      );
+      const matchedLink = links.find((a) => n && (a.innerText || '').includes(n)) || links[0];
+      if (!matchedLink) return null;
+      const row = matchedLink.closest('[class*="card"], [class*="item"], li') || matchedLink.parentElement;
+      const r = (row || matchedLink).getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    }, needle),
+  );
+
+  if (!rowBox) {
+    console.warn('[bili] 草稿列表未找到匹配草稿行，保留草稿箱列表页供人工一键打开');
+    return { reopened: false, page };
+  }
+
+  // Hover row so Bilibili reveals `<a class="bcc-cmadc-btn edit">编辑</a>`
+  await human.moveTo(rowBox.x + rowBox.width * 0.45, rowBox.y + rowBox.height * 0.5);
+  await human.pause(550, 900, '悬停草稿行显示编辑按钮');
+
+  const beforeTabs = await snapshotSpaceTabs(task);
+  const clickedEdit = await human.clickWithScroll(
+    () =>
+      page.evaluate((n) => {
+        const editBtns = Array.from(document.querySelectorAll('a.bcc-cmadc-btn.edit, a[href*="type=draft&draftId="]')).filter(
+          (el) => el.getBoundingClientRect().width > 16 && el.getBoundingClientRect().height > 14,
+        );
+        const editOnly = editBtns.filter((el) => (el.innerText || '').replace(/\s+/g, '').trim() === '编辑');
+        let target = null;
+        if (editOnly.length) {
+          target =
+            editOnly.find((b) => {
+              const card = b.closest('[class*="card"], [class*="item"], li') || b.parentElement?.parentElement;
+              return n && (card?.innerText || '').includes(n);
+            }) || editOnly[0];
+        } else {
+          target = editBtns.find((a) => n && (a.innerText || '').includes(n)) || editBtns[0];
+        }
+        if (!target) return null;
+        const r = target.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }, needle),
+    { kind: 'button', step: 'bili_reopen_draft_edit' },
+  );
+
+  if (!clickedEdit.ok) {
+    console.warn('[bili] 未定位到草稿「编辑」按钮，保留草稿箱列表页供人工一键打开');
+    return { reopened: false, page };
+  }
+
+  const popupPage = await adoptNewTabIfOpened(task, beforeTabs, { waitMs: 3500 });
+  const targetPage = popupPage || page;
+  if (popupPage) {
+    await page.close().catch(() => {});
+  }
+
+  for (let i = 0; i < 35; i++) {
+    await human.pause(700, 1100);
+    const ready = await targetPage
+      .evaluate(() => {
+        const inp = document.querySelector('input[placeholder="请输入稿件标题"]');
+        const bodyTxt = document.body?.innerText || '';
+        const loading = /正在加载中/.test(bodyTxt);
+        return Boolean(inp && inp.getBoundingClientRect().width > 50 && !loading && (inp.value || '').trim().length > 0);
+      })
+      .catch(() => false);
+    if (ready) {
+      await human.pause(1200, 2000, 'B站草稿编辑页就绪');
+      return { reopened: true, page: targetPage };
+    }
+  }
+  return { reopened: false, page: targetPage };
+}
+
+const spaceCtx = await openPublishTab({
+  spaceName: job.spaceName,
+  spaceId: job.spaceId,
+  profileId: job.profileId,
+  platform: 'bilibili',
+});
+const { task, existingLabels } = spaceCtx;
+let page = spaceCtx.page;
+const telemetry = createTelemetryReporter({
+  platform: 'bilibili',
+  mode,
+  spaceId: spaceCtx.spaceId,
+  spaceName: spaceCtx.spaceName,
+  pageLabel: spaceCtx.pageLabel,
+});
+let human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag: 'bili' });
+
+let handoffForUser = false;
 
 try {
   await page
@@ -395,12 +794,18 @@ try {
     })
     .catch((e) => console.warn('goto note', e.message?.slice(0, 120)));
   await suppressNativeFileDialog(page);
-  await humanPause(3000, 5500, '上传页加载', 'bili');
+  await human.pause(2800, 5000, '上传页加载');
+
+  const audit = await runRuntimeFingerprintProbe(page, { platform: 'bilibili', profileId: job.profileId });
+  telemetry.setFingerprintAudit(audit);
+  telemetry.assertSafeToProceed({ allowRisk: job.allowFingerprintRisk, resultFile: job.resultFile });
 
   const curUrl = await page.url();
   console.log('Bilibili URL:', curUrl);
   if (curUrl.includes('login') || curUrl.includes('passport')) {
     console.log('NEED_LOGIN_BILIBILI');
+    handoffForUser = true;
+    telemetry.emitReport({ status: 'need_login', url: curUrl, draftBackedUp: false, resultFile: job.resultFile });
     throw new Error('NEED_LOGIN_BILIBILI');
   }
 
@@ -410,28 +815,44 @@ try {
       console.warn('[bili] 上传后未出现表单，刷新上传页重试一次...');
       await page.goto('https://member.bilibili.com/platform/upload/video/frame', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
       await suppressNativeFileDialog(page);
-      await humanPause(3000, 5000, '重试上传页加载', 'bili');
+      await human.pause(2800, 4800, '重试上传页加载');
     }
 
     let inputFound = false;
     for (let i = 0; i < 30; i++) {
-      inputFound = await page.evaluate(() => {
-        const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter(
+      inputFound = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('input[type="file"]')).some(
           (inp) => (inp.accept || '').includes('.mp4') || (inp.accept || '').includes('video'),
-        );
-        if (inputs[0]) {
-          inputs[0].id = 'bili-video-upload-target';
-          return true;
-        }
-        return false;
-      });
+        ),
+      );
       if (inputFound) break;
-      await humanPause(800, 1200);
+      await human.pause(700, 1100);
     }
     if (!inputFound) continue;
 
-    await humanPause(1200, 2200, '选视频前', 'bili');
-    await page.setInputFiles('#bili-video-upload-target', videoPath);
+    await human.attachFiles({
+      files: videoPath,
+      readOnlyInputSelectors: [
+        'input[type="file"][accept*=".mp4"]',
+        'input[type="file"][accept*="video"]',
+        'input[type="file"]',
+      ],
+      getUploadTriggerBox: () =>
+        page.evaluate(() => {
+          const btn =
+            document.querySelector('.bcc-upload-wrapper .upload-btn, .upload-btn') ||
+            Array.from(document.querySelectorAll('button, .bcc-button, div, span')).find(
+              (el) =>
+                el.childElementCount <= 1 &&
+                /^上传视频$/.test((el.innerText || '').replace(/\s+/g, '').trim()) &&
+                el.getBoundingClientRect().width > 40,
+            );
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      step: 'bili_upload_video',
+    });
 
     let waited = 0;
     let noFormTicks = 0;
@@ -454,287 +875,468 @@ try {
       } else {
         noFormTicks = 0;
       }
-      await humanPause(1500, 2200);
+      await human.pause(1500, 2200);
       waited += 2000;
     }
     if (formReady) break;
   }
   if (!formReady) throw new Error('BILIBILI_UPLOAD_FORM_NOT_LOADED');
-  await humanPause(4000, 7000, '表单就绪', 'bili');
+  await human.pause(3200, 5600, '表单就绪');
 
-  await page.evaluate((t) => {
-    const inp = document.querySelector('input[placeholder="请输入稿件标题"]');
-    if (!inp) return;
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-    if (setter) setter.call(inp, t);
-    else inp.value = t;
-    inp.dispatchEvent(new Event('input', { bubbles: true }));
-    inp.dispatchEvent(new Event('change', { bubbles: true }));
-  }, title);
-  await humanPause(1000, 1800, '标题后', 'bili');
+  // 1) Humanized title fill (no prototype value setter)
+  await human.fillInput(
+    () =>
+      page.evaluate(() => {
+        const inp = document.querySelector('input[placeholder="请输入稿件标题"]');
+        if (!inp) return null;
+        const r = inp.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      }),
+    title,
+    { clearFirst: true, step: 'bili_fill_title' },
+  );
+  await human.pause(850, 1650, '标题后');
 
-  await page.evaluate(() => {
+  // 2) Clear description via keyboard (or fill optional job.body)
+  const descHasContent = await page.evaluate(() => {
     const desc = document.querySelector('.ql-editor');
-    if (desc) desc.innerHTML = '';
+    return Boolean(desc && (desc.innerText || '').trim().length > 0);
   });
+  if (descHasContent || job.body) {
+    await human.fillRichText(
+      () =>
+        page.evaluate(() => {
+          const desc = document.querySelector('.ql-editor');
+          if (!desc) return null;
+          const r = desc.getBoundingClientRect();
+          return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+        }),
+      job.body ? String(job.body).trim() : '',
+      { clearFirst: true, step: 'bili_desc_editor' },
+    );
+    await human.pause(450, 850);
+  }
 
-  // 分区选择（若 job 指定了 partition/category，或根据标题/标签智能推断，杜绝无干预时平台默认记忆残留的分区）
+  // 3) Partition selection
   const explicitPartition = job.partition || job.category;
   const targetPartition = explicitPartition || inferBilibiliPartition(title, allTags);
   console.log(`[bili] 目标分区: ${targetPartition} (显式指定: ${explicitPartition ? '是' : '否，智能推断'})`);
-
   try {
-    const partRes = await page.evaluate(async (target) => {
-      const vht = document.querySelector('.video-human-type');
-      if (!vht) return { ok: false, reason: 'no .video-human-type' };
-
-      const currentText = vht.querySelector('.select-controller')?.innerText.trim() || '';
-      if (currentText.includes(target)) {
-        return { ok: true, already: true, currentText };
+    const currentPart = await page.evaluate(() =>
+      (document.querySelector('.video-human-type .select-controller')?.innerText || '').trim(),
+    );
+    if (!currentPart.includes(targetPartition)) {
+      const openDrop = await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const ctrl = document.querySelector('.video-human-type .select-controller');
+            if (!ctrl) return null;
+            const r = ctrl.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'bili_open_partition' },
+      );
+      if (openDrop.ok) {
+        await human.pause(550, 900);
+        await human.clickWithScroll(
+          () =>
+            page.evaluate((target) => {
+              const items = Array.from(document.querySelectorAll('.video-human-type .drop-list-v2-item'));
+              const hit = items.find((el) => {
+                const titleAttr = (el.getAttribute('title') || '').trim();
+                const text = (el.innerText || '').trim();
+                return titleAttr === target || text.includes(target);
+              });
+              if (!hit) return null;
+              const r = hit.getBoundingClientRect();
+              const drop = hit.closest('.drop-list-v2-container, [class*="drop-list"]');
+              const dr = drop ? drop.getBoundingClientRect() : null;
+              return r.width > 0
+                ? {
+                    x: r.left,
+                    y: r.top,
+                    width: r.width,
+                    height: r.height,
+                    containerBox: dr && dr.width > 40 && dr.height > 40 ? { x: dr.left, y: dr.top, width: dr.width, height: dr.height } : null,
+                  }
+                : null;
+            }, targetPartition),
+          { kind: 'button', step: 'bili_pick_partition' },
+        );
+        await human.pause(550, 900, '选择分区后');
       }
-
-      const selectCtrl = vht.querySelector('.select-controller');
-      if (!selectCtrl) return { ok: false, reason: 'no select-controller' };
-
-      selectCtrl.scrollIntoView({ block: 'center' });
-      selectCtrl.click();
-      await new Promise((r) => setTimeout(r, 600));
-
-      const items = Array.from(document.querySelectorAll('.video-human-type .drop-list-v2-item'));
-      const hit = items.find((el) => {
-        const titleAttr = (el.getAttribute('title') || '').trim();
-        const text = (el.innerText || '').trim();
-        return titleAttr === target || text.includes(target);
-      });
-
-      if (!hit) {
-        return {
-          ok: false,
-          reason: 'partition item not found',
-          target,
-          available: items.map((i) => i.getAttribute('title') || i.innerText.trim()).slice(0, 15),
-        };
-      }
-
-      hit.scrollIntoView({ block: 'center' });
-      hit.click();
-      await new Promise((r) => setTimeout(r, 600));
-
-      const afterText = vht.querySelector('.select-controller')?.innerText.trim() || '';
-      return { ok: true, before: currentText, after: afterText };
-    }, targetPartition);
-
-    console.log('[bili] 分区选择结果:', JSON.stringify(partRes));
-    await humanPause(600, 1000, '选择分区后', 'bili');
+    }
   } catch (e) {
     console.warn('[bili] 分区选择 note:', String(e?.message || e).slice(0, 100));
   }
 
-  await clearExistingTags(page);
+  await clearExistingTags(page, human);
 
-  // Associate activity topic FIRST if autoHotspot is on, because Bilibili's 参与话题 occupies 1 of the 10 tag slots.
   if (autoHotspot) {
     try {
-      await associateBilibiliActivityTopic(page);
+      await associateBilibiliActivityTopic(page, human);
     } catch (e) {
       console.warn('[bili] 参与话题 note:', String(e?.message || e).slice(0, 120));
     }
   }
 
+  // 4) Enter tags with real humanized typing + post-Enter chip verification retry
   for (const tag of tags) {
     const curState = await page.evaluate(() => {
       const chips = Array.from(document.querySelectorAll('.label-item-v2-container'))
         .map((el) => (el.innerText || '').replace(/[×x]/g, '').trim())
         .filter(Boolean);
       const inp = document.querySelector('input[placeholder="按回车键Enter创建标签"]');
-      if (!inp) return { count: chips.length, chips, box: null, hasVal: false };
-      inp.scrollIntoView({ block: 'center' });
-      const r = inp.getBoundingClientRect();
       return {
         count: chips.length,
         chips,
-        hasVal: (inp.value || '').length > 0,
-        box: r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2 } : null,
+        hasVal: Boolean(inp && (inp.value || '').length > 0),
       };
     });
     if (curState.count >= 10) break;
     if (curState.chips.some((c) => c.toLowerCase() === tag.trim().toLowerCase())) continue;
 
-    if (curState.box) {
-      await humanMouseClick(page, curState.box.x, curState.box.y, { radius: 3, tag: 'bili' });
-      await humanPause(150, 260);
-    } else {
-      await page.evaluate(() => {
-        document.querySelector('input[placeholder="按回车键Enter创建标签"]')?.focus();
-      });
-    }
-    // IMPORTANT: Never press Backspace when tag input is empty — Bilibili deletes the previous tag chip on empty Backspace!
-    if (curState.hasVal) {
-      await page.keyboard.press('Control+a');
-      await page.keyboard.press('Backspace');
-      await humanPause(100, 180);
-    }
-    await page.keyboard.insertText(tag);
-    await humanPause(250, 420);
-    await page.keyboard.press('Enter');
-    await humanPause(550, 850, `标签 ${tag}`, 'bili');
-
-    const added = await page.evaluate((t) => {
-      const target = t.trim().toLowerCase();
-      return Array.from(document.querySelectorAll('.label-item-v2-container')).some((el) =>
-        (el.innerText || '').replace(/[×x\s]/g, '').trim().toLowerCase().includes(target),
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const inp = document.querySelector('input[placeholder="按回车键Enter创建标签"]');
+            if (!inp) return null;
+            const r = inp.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'input', step: 'bili_tag_input' },
       );
-    }, tag);
+      const hasValNow = await page.evaluate(
+        () => Boolean((document.querySelector('input[placeholder="按回车键Enter创建标签"]')?.value || '').length > 0),
+      );
+      // Never press Backspace on empty tag input (Bilibili deletes the previous chip!)
+      if (hasValNow) {
+        await human.clearFocused();
+      }
+      await human.insertText(tag);
+      await human.pause(240, 420);
+      await human.pressKey('Enter');
+      await human.pause(480, 780, `标签 ${tag}`);
 
-    if (!added) {
-      await page.evaluate((t) => {
-        const inp = document.querySelector('input[placeholder="按回车键Enter创建标签"]');
-        if (!inp) return;
-        inp.focus();
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-        if (setter) setter.call(inp, t);
-        else inp.value = t;
-        inp.dispatchEvent(new Event('input', { bubbles: true }));
-        inp.dispatchEvent(new Event('change', { bubbles: true }));
-      }, tag);
-      await humanPause(200, 320);
-      await page.keyboard.press('Enter');
-      await humanPause(550, 850, `标签重试 ${tag}`, 'bili');
+      const added = await page.evaluate(
+        ({ beforeCnt, expectTag }) => {
+          const chips = Array.from(document.querySelectorAll('.label-item-v2-container'))
+            .map((el) => (el.innerText || '').replace(/[×x]/g, '').trim().toLowerCase())
+            .filter(Boolean);
+          return chips.length > beforeCnt || chips.includes(expectTag.toLowerCase());
+        },
+        { beforeCnt: curState.count, expectTag: tag.trim() },
+      );
+      if (added) break;
+      if (attempt === 0) console.warn(`[bili] 标签 "${tag}" 未立即成 chip，拟人重试一次...`);
     }
   }
 
-  const effectiveCover = ensureCoverFile(videoPath, coverPath);
+  // 5) Cover upload — Bilibili's 2026 封面制作 modal has dual slots: 首页推荐封面(4:3) + 个人空间封面(16:9)
+  // Note: Bilibili has NO built-in frame-0 auto-detection; if --cover / --cover-horizontal is omitted,
+  // we extract frame 0 via ffmpeg and explicitly upload & verify cover rendering.
+  const explicitCover = coverHorizontalPath || coverPath || coverVerticalPath;
+  const effectiveCover = ensureCoverFile(videoPath, explicitCover);
+  const cover4x3 =
+    (coverPath && fs.existsSync(coverPath.replace(/\//g, path.sep)) ? coverPath : null) || effectiveCover;
+  const cover16x9 =
+    (coverHorizontalPath && fs.existsSync(coverHorizontalPath.replace(/\//g, path.sep)) ? coverHorizontalPath : null) ||
+    effectiveCover;
+
   if (effectiveCover && fs.existsSync(effectiveCover.replace(/\//g, path.sep))) {
+    console.log(
+      `[bili] 开始上传封面 (${explicitCover ? '显式封面' : 'ffmpeg 第 0 帧回退'}): 4:3=${path.basename(cover4x3)}, 16:9=${path.basename(cover16x9)}`,
+    );
     try {
       await suppressNativeFileDialog(page);
-      await page.evaluate(() => {
-        const nodes = Array.from(document.querySelectorAll('div, span, button, a, label'));
-        const leaf = nodes.find(
-          (el) =>
-            el.childElementCount === 0 &&
-            /^\+?\s*添加封面$|^更改封面$|^封面设置$|^上传封面$/.test(
-              (el.innerText || '').replace(/\s+/g, ' ').trim(),
-            ) &&
-            el.getBoundingClientRect().width > 0,
-        );
-        const box =
-          leaf ||
-          document.querySelector('.cover-upload, [class*="cover-upload"], [class*="cover-select"]');
-        box?.scrollIntoView({ block: 'center' });
-        box?.click();
-      });
-      await humanPause(1200, 2200);
-      const clickedUploadTab = await page.evaluate(() => {
-        const modals = Array.from(
-          document.querySelectorAll('.bcc-dialog, [class*="dialog"], [class*="modal"], [role="dialog"]'),
-        ).filter((el) => {
-          const r = el.getBoundingClientRect();
-          return r.width > 300 && r.height > 200 && /封面制作|上传封面/.test(el.innerText || '');
-        });
-        const modal = modals[modals.length - 1];
-        if (!modal) return false;
-        const tab = Array.from(modal.querySelectorAll('div, span, button, a')).find(
-          (el) =>
-            el.childElementCount <= 1 &&
-            /^上传封面$/.test((el.innerText || '').replace(/\s+/g, '').trim()) &&
-            el.getBoundingClientRect().width > 0,
-        );
-        if (tab) {
-          tab.click();
-          return true;
-        }
-        return false;
-      });
-      if (clickedUploadTab) {
-        await humanPause(600, 1000);
-      }
-      const coverInputReady = await page.evaluate(() => {
-        const modals = Array.from(
-          document.querySelectorAll('.bcc-dialog, [class*="dialog"], [class*="modal"], [role="dialog"]'),
-        ).filter((el) => {
-          const r = el.getBoundingClientRect();
-          return r.width > 300 && r.height > 200 && /封面制作|上传封面/.test(el.innerText || '');
-        });
-        const dialog = modals[modals.length - 1];
-        const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) =>
-          /(image|png|jpg|jpeg|webp)/i.test(inp.accept || ''),
-        );
-        const inp = dialog?.querySelector('input[type="file"]') || inputs[inputs.length - 1] || inputs[0];
-        if (!inp) return false;
-        inp.id = 'bili-cover-upload-target';
-        return true;
-      });
-      if (coverInputReady) {
-        await page.setInputFiles('#bili-cover-upload-target', effectiveCover);
-        await humanPause(2500, 4000, '封面上传', 'bili');
-
-        const confirmBtn = await page.evaluate(() => {
-          const modals = Array.from(
-            document.querySelectorAll('.bcc-dialog, [class*="dialog"], [class*="modal"], [role="dialog"]'),
-          ).filter((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 300 && r.height > 200 && /封面制作/.test(el.innerText || '');
-          });
-          const modal = modals[modals.length - 1] || document;
-          const btns = Array.from(modal.querySelectorAll('button, [role="button"], span, div')).filter((b) => {
-            const r = b.getBoundingClientRect();
-            return r.width > 20 && r.height > 16;
-          });
-          const okBtn =
-            btns.find((b) => /^(完成|确定|确认|保存)$/.test((b.innerText || '').replace(/\s+/g, '').trim())) ||
-            modal.querySelector('button.bcc-button--primary, [class*="primary"][class*="btn"]');
-          if (!okBtn) return null;
-          okBtn.scrollIntoView({ block: 'center' });
-          const clickable = okBtn.closest('button, [role="button"]') || okBtn;
-          clickable.click();
-          const r = clickable.getBoundingClientRect();
-          return {
-            x: r.left + r.width / 2,
-            y: r.top + r.height / 2,
-            text: (clickable.innerText || '').replace(/\s+/g, '').trim(),
-          };
-        });
-
-        await humanPause(500, 650);
-        const stillOpenAfterDomClick = await page.evaluate(() =>
-          Array.from(
-            document.querySelectorAll('.bcc-dialog, [class*="dialog"], [class*="modal"], [role="dialog"]'),
-          ).some((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 300 && r.height > 200 && /封面制作/.test(el.innerText || '');
+      const openedCover = await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const target =
+              document.querySelector('.cover-empty-pill, .cover-slot, .cover-empty, .cover-upload, [class*="cover-upload"], [class*="cover-select"]') ||
+              Array.from(document.querySelectorAll('div, span, button, a, label')).find(
+                (el) =>
+                  el.childElementCount <= 1 &&
+                  /^\+?\s*添加封面$|^更改封面$|^更换封面$|^封面设置$|^上传封面$/.test(
+                    (el.innerText || '').replace(/\s+/g, ' ').trim(),
+                  ) &&
+                  el.getBoundingClientRect().width > 0,
+              );
+            if (!target) return null;
+            const r = target.getBoundingClientRect();
+            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
           }),
-        );
-        if (stillOpenAfterDomClick && confirmBtn && confirmBtn.x > 0 && confirmBtn.y > 0) {
-          await humanMouseClick(page, confirmBtn.x, confirmBtn.y, { radius: 3, tag: 'bili' });
-        }
-        await humanPause(1800, 2800, '封面确认', 'bili');
+        { kind: 'button', step: 'bili_open_cover_modal' },
+      );
+      if (openedCover.ok) {
+        await human.pause(1400, 2200, '等待封面制作弹窗');
 
-        const stuckOpen = await page.evaluate(() => {
-          const modals = Array.from(
-            document.querySelectorAll('.bcc-dialog, [class*="dialog"], [class*="modal"], [role="dialog"]'),
-          ).filter((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 300 && r.height > 200 && /封面制作/.test(el.innerText || '');
+        // New 2026 UI: `.cover-editor-panel-canvas` directly exposes two `<input type="file">` (4:3 + 16:9)
+        const canvasInputCount = await page
+          .evaluate(() => document.querySelectorAll('.cover-editor-panel-canvas input[type="file"]').length)
+          .catch(() => 0);
+
+        if (canvasInputCount >= 2 && typeof page.locator === 'function') {
+          await page.locator('.cover-editor-panel-canvas input[type="file"]').nth(0).setInputFiles(cover4x3);
+          await human.pause(1600, 2500, '上传首页推荐封面(4:3)');
+          await page.locator('.cover-editor-panel-canvas input[type="file"]').nth(1).setInputFiles(cover16x9);
+          await human.pause(2000, 3000, '上传个人空间封面(16:9)');
+        } else if (canvasInputCount === 1) {
+          await page.setInputFiles('.cover-editor-panel-canvas input[type="file"]', effectiveCover);
+          await human.pause(2200, 3200, '上传封面');
+        } else {
+          // Legacy Bilibili cover modal fallback: click 「上传封面」 tab then attach
+          await human.clickWithScroll(
+            () =>
+              page.evaluate(() => {
+                const modals = Array.from(
+                  document.querySelectorAll('.bcc-dialog, [class*="dialog"], [class*="modal"], [role="dialog"]'),
+                ).filter((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 300 && r.height > 200 && /封面制作|上传封面/.test(el.innerText || '');
+                });
+                const modal = modals[modals.length - 1];
+                if (!modal) return null;
+                const tab = Array.from(modal.querySelectorAll('div, span, button, a')).find(
+                  (el) =>
+                    el.childElementCount <= 1 &&
+                    /^上传封面$/.test((el.innerText || '').replace(/\s+/g, '').trim()) &&
+                    el.getBoundingClientRect().width > 0,
+                );
+                if (!tab) return null;
+                const r = tab.getBoundingClientRect();
+                return { x: r.left, y: r.top, width: r.width, height: r.height };
+              }),
+            { kind: 'button', step: 'bili_cover_upload_tab' },
+          );
+          await human.pause(550, 950);
+          await human.attachFiles({
+            files: effectiveCover,
+            readOnlyInputSelectors: [
+              '.cover-editor input[type="file"][accept*="image"]',
+              '.cover-editor input[type="file"]',
+              '.bcc-dialog input[type="file"][accept*="image"]',
+              '[role="dialog"] input[type="file"][accept*="image"]',
+              'input[type="file"][accept*="image"]',
+            ],
+            step: 'bili_cover_file',
           });
-          const modal = modals[modals.length - 1];
-          if (!modal) return false;
-          const closeBtn = modal.querySelector('.bcc-dialog__close, [class*="close"], .icon-close');
-          closeBtn?.click();
-          return true;
-        });
-        if (stuckOpen) {
-          await page.keyboard.press('Escape');
-          await humanPause(550, 750);
+          await human.pause(2400, 3600, '封面上传');
         }
+
+        // Click bottom-right 「完成」 / 「确认」 button inside outer `.cover-editor.bcc-dialog__wrap`
+        // (modal is 1220×904 inside a fixed overflow:auto wrap, so pass containerBox for X+Y wheel scrolling!)
+        const confirmCover = await human.clickWithScroll(
+          () =>
+            page.evaluate(() => {
+              const wrap =
+                Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).find((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 350 && r.height > 250 && /封面制作|首页推荐封面|个人空间封面/.test(el.innerText || '');
+                }) ||
+                Array.from(document.querySelectorAll('.bcc-dialog, [role="dialog"]')).find((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 350 && r.height > 250 && /封面制作|首页推荐封面|个人空间封面/.test(el.innerText || '');
+                });
+              if (!wrap) return null;
+              const wr = wrap.getBoundingClientRect();
+              // Aim wheel containerBox at the top-right non-canvas area of `.cover-editor` so wheeling
+              // never lands on the interactive cropper canvas and reliably scrolls `完成` into view.
+              const containerBox =
+                wr.width > 200 && wr.height > 200
+                  ? {
+                      x: wr.left + wr.width * 0.68,
+                      y: wr.top + 28,
+                      width: Math.max(80, wr.width * 0.28),
+                      height: Math.min(220, Math.max(80, wr.height * 0.3)),
+                    }
+                  : null;
+              const directSubmit = wrap.querySelector('.button.submit');
+              let clickable = null;
+              if (directSubmit && directSubmit.getBoundingClientRect().width > 20) {
+                clickable = directSubmit;
+              } else {
+                const btns = Array.from(wrap.querySelectorAll('button, [role="button"], .bcc-button, .button, div, span')).filter((b) => {
+                  const r = b.getBoundingClientRect();
+                  return r.width > 30 && r.height > 20 && !b.disabled && b.childElementCount <= 1;
+                });
+                clickable =
+                  btns.find((b) => /^(完成|确定|确认|保存)$/.test((b.innerText || '').replace(/\s+/g, '').trim())) || null;
+              }
+              if (!clickable) return null;
+              const r = clickable.getBoundingClientRect();
+              return { x: r.left, y: r.top, width: r.width, height: r.height, containerBox };
+            }),
+          {
+            kind: 'button',
+            step: 'bili_cover_confirm',
+            fallbackFn: () =>
+              page.evaluate(() => {
+                const wrap = Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).find(
+                  (el) => el.getBoundingClientRect().width > 350 && /封面制作|首页推荐封面/.test(el.innerText || ''),
+                );
+                if (!wrap) return false;
+                const btn =
+                  wrap.querySelector('.button.submit') ||
+                  Array.from(wrap.querySelectorAll('button, .button, .bcc-button')).find((b) =>
+                    /^(完成|确定|确认|保存)$/.test((b.innerText || '').replace(/\s+/g, '').trim()),
+                  );
+                if (!btn) return false;
+                btn.click(); // @fingerprint-fallback: narrow viewport fixed cover-editor modal confirm
+                return true;
+              }),
+          },
+        );
+        await human.pause(1500, 2400, '封面确认');
+
+        // Bilibili 2026 secondary prompt: 「检测到个人空间封面 (16:9) 未修改 — 是否将 4:3 改动同步到 16:9 → [确认同步]」
+        const syncClicked = await human.clickWithScroll(
+          () =>
+            page.evaluate(() => {
+              const btn = Array.from(document.querySelectorAll('button, [role="button"], .bcc-button, div, span')).find((el) => {
+                const t = (el.innerText || '').replace(/\s+/g, '').trim();
+                const r = el.getBoundingClientRect();
+                return el.childElementCount <= 1 && /^(确认同步|同步并完成|确定同步)$/.test(t) && r.width > 40 && r.height > 20;
+              });
+              if (!btn) return null;
+              const r = btn.getBoundingClientRect();
+              return { x: r.left, y: r.top, width: r.width, height: r.height };
+            }),
+          { kind: 'button', step: 'bili_cover_sync_confirm' },
+        );
+        if (syncClicked.ok) {
+          await human.pause(1800, 2600, '确认同步4:3与16:9双封面');
+          // Wait up to ~5s for Bilibili to finish uploading synced cover blobs and close modal
+          let stillAfterSync = true;
+          for (let w = 0; w < 10; w++) {
+            stillAfterSync = await page.evaluate(() =>
+              Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).some((el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 300 && r.height > 200 && /封面制作|首页推荐封面/.test(el.innerText || '');
+              }),
+            );
+            if (!stillAfterSync) break;
+            await human.pause(450, 650);
+          }
+          // If 确认同步 synced 16:9 inside the editor without auto-closing, click 完成 once more to commit
+          if (stillAfterSync) {
+            await human.clickWithScroll(
+              () =>
+                page.evaluate(() => {
+                  const wrap = Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).find(
+                    (el) => el.getBoundingClientRect().width > 350 && /封面制作|首页推荐封面/.test(el.innerText || ''),
+                  );
+                  if (!wrap) return null;
+                  const btn = wrap.querySelector('.button.submit');
+                  if (!btn) return null;
+                  const r = btn.getBoundingClientRect();
+                  const wr = wrap.getBoundingClientRect();
+                  return r.width > 20
+                    ? {
+                        x: r.left,
+                        y: r.top,
+                        width: r.width,
+                        height: r.height,
+                        containerBox: {
+                          x: wr.left + wr.width * 0.68,
+                          y: wr.top + 28,
+                          width: Math.max(80, wr.width * 0.28),
+                          height: Math.min(220, Math.max(80, wr.height * 0.3)),
+                        },
+                      }
+                    : null;
+                }),
+              { kind: 'button', step: 'bili_cover_confirm_after_sync' },
+            );
+            await human.pause(1800, 2600, '同步后确认提交封面');
+          }
+        }
+
+        // Wait briefly for cover modal close animation before checking stuck state
+        let stuckOpen = false;
+        for (let w = 0; w < 8; w++) {
+          stuckOpen = await page.evaluate(() =>
+            Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).some((el) => {
+              const r = el.getBoundingClientRect();
+              return r.width > 300 && r.height > 200 && /封面制作|首页推荐封面/.test(el.innerText || '');
+            }),
+          );
+          if (!stuckOpen) break;
+          await human.pause(400, 600);
+        }
+        if (stuckOpen) {
+          console.warn('[bili] 封面制作弹窗确认后仍未关闭，尝试点击「取消」/关闭按钮防止遮挡后续表单');
+          await human.clickWithScroll(
+            () =>
+              page.evaluate(() => {
+                const wrap = Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).find(
+                  (el) => el.getBoundingClientRect().width > 300 && /封面制作|首页推荐封面/.test(el.innerText || ''),
+                );
+                if (!wrap) return null;
+                const wr = wrap.getBoundingClientRect();
+                const cancel =
+                  Array.from(wrap.querySelectorAll('.button, button')).find(
+                    (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '取消' && b.getBoundingClientRect().width > 20,
+                  ) || wrap.querySelector('.cover-editor-head-close');
+                if (!cancel) return null;
+                const r = cancel.getBoundingClientRect();
+                return {
+                  x: r.left,
+                  y: r.top,
+                  width: r.width,
+                  height: r.height,
+                  containerBox: {
+                    x: wr.left + wr.width * 0.68,
+                    y: wr.top + 28,
+                    width: Math.max(80, wr.width * 0.28),
+                    height: Math.min(220, Math.max(80, wr.height * 0.3)),
+                  },
+                };
+              }),
+            { kind: 'button', step: 'bili_cover_close_stuck' },
+          );
+          await human.pause(600, 900);
+        }
+
+        const coverRendered = await page.evaluate(() => {
+          const empty = document.querySelector('.cover-empty');
+          if (empty && empty.getBoundingClientRect().width > 0) return false;
+          const coverEl = document.querySelector('.cover-main, .cover-slot, .cover');
+          if (!coverEl) return false;
+          const hasImg = Array.from(coverEl.querySelectorAll('img')).some(
+            (im) => im.getBoundingClientRect().width > 40 && im.naturalWidth > 0,
+          );
+          const hasBg = Array.from(coverEl.querySelectorAll('*')).some((el) => {
+            const bg = getComputedStyle(el).backgroundImage || '';
+            return bg.includes('url(') && el.getBoundingClientRect().width > 60;
+          });
+          return hasImg || hasBg || !empty;
+        });
+        console.log(
+          coverRendered
+            ? `BILIBILI_COVER_SET (confirm=${confirmCover.ok})`
+            : `BILIBILI_COVER_UNCONFIRMED (confirm=${confirmCover.ok})`,
+        );
       }
     } catch (e) {
-      console.log('cover optional fail', String(e));
+      console.warn('[bili] 封面上传异常:', String(e?.message || e));
     }
   }
+
+  // 5.5) AI declaration (fills 「* 创作声明」= 含AI生成内容) & Self-made type check (「类型: 自制」or non-repost 创作声明)
+  if (job.aiGenerated === true) {
+    try {
+      await declareBilibiliAiGenerated(page, { human });
+    } catch (e) {
+      console.warn('[bili] 创作声明 note:', String(e?.message || e).slice(0, 120));
+    }
+  }
+  await ensureBilibiliSelfMadeType(page, human);
 
   if (autoHotspot) {
     try {
-      await addBilibiliRecommendedTags(page);
+      await addBilibiliRecommendedTags(page, human);
     } catch (e) {
       console.warn('[bili] 推荐标签 note:', String(e?.message || e).slice(0, 120));
     }
@@ -747,154 +1349,61 @@ try {
   );
   console.log(`BILIBILI_FINAL_TAGS: ${finalTags.length}/10`, JSON.stringify(finalTags));
 
-  if (job.aiGenerated === true) {
-    try {
-      await declareBilibiliAiGenerated(page);
-    } catch (e) {
-      console.warn('[bili] 创作声明 note:', String(e?.message || e).slice(0, 120));
-    }
-  }
-
   if (schedule) {
-    try {
-      console.log(`[bili] 设置定时发布: ${schedule.dateTimeStr}`);
-      const switchRes = await page.evaluate(() => {
-        const sw = document.querySelector('.time-container .switch-container');
-        if (!sw) return { ok: false, reason: 'no switch' };
-        sw.scrollIntoView({ block: 'center' });
-        const isActive = /\b(on|active|checked)\b/.test(sw.className) || sw.className.includes('switch-container-active');
-        if (!isActive) sw.click();
-        return { ok: true, wasActive: isActive };
-      });
-      console.log('[bili] 定时开关:', JSON.stringify(switchRes));
-      await humanPause(800, 1400, '开启定时开关后', 'bili');
-
-      const dateOpen = await page.evaluate(() => {
-        const btn = document.querySelector('.date-picker-date');
-        if (!btn) return false;
-        btn.scrollIntoView({ block: 'center' });
-        btn.click();
-        return true;
-      });
-      if (dateOpen) {
-        await humanPause(600, 1000, '打开日期面板', 'bili');
-        const dayRes = await page.evaluate((targetDay) => {
-          const cells = Array.from(document.querySelectorAll('.date-picker-container .date-wrp > div, .date-picker-container .date-wrp span, .date-picker-container [class*="date-item"], .date-picker-container li'));
-          const hit = cells.find(c => (c.innerText || '').trim() === String(targetDay) && !c.className.includes('disabled') && !c.className.includes('prev') && !c.className.includes('next'));
-          if (hit) {
-            hit.click();
-            return { ok: true, text: hit.innerText.trim() };
-          }
-          const hit2 = Array.from(document.querySelectorAll('.date-picker-container *')).find(c => c.children.length === 0 && (c.innerText || '').trim() === String(targetDay) && !c.className.includes('disabled'));
-          if (hit2) {
-            hit2.click();
-            return { ok: true, fallback: true, text: hit2.innerText.trim() };
-          }
-          return { ok: false };
-        }, schedule.day);
-        console.log('[bili] 选择日期结果:', JSON.stringify(dayRes));
-        await humanPause(600, 1000, '选定日期后', 'bili');
-      }
-
-      const timeOpen = await page.evaluate(() => {
-        const btn = document.querySelector('.date-picker-timer');
-        if (!btn) return false;
-        btn.scrollIntoView({ block: 'center' });
-        btn.click();
-        return true;
-      });
-      if (timeOpen) {
-        await humanPause(600, 1000, '打开时间面板', 'bili');
-        const timeRes = await page.evaluate((targetHour, targetMin) => {
-          const cols = Array.from(document.querySelectorAll('.time-picker-panel-select-wrp, .time-picker-body-wrp ul, .time-picker-body-wrp > div'));
-          const hourCol = cols[0];
-          const minCol = cols[1];
-          let hourHit = null;
-          let minHit = null;
-          if (hourCol) {
-            const hours = Array.from(hourCol.querySelectorAll('li, div, span')).filter(el => (el.innerText || '').trim() === String(targetHour) || (el.innerText || '').trim() === String(targetHour).padStart(2, '0'));
-            hourHit = hours[0];
-            hourHit?.click();
-          }
-          if (minCol) {
-            const mins = Array.from(minCol.querySelectorAll('li, div, span')).filter(el => (el.innerText || '').trim() === String(targetMin) || (el.innerText || '').trim() === String(targetMin).padStart(2, '0'));
-            minHit = mins[0];
-            minHit?.click();
-          }
-          return {
-            hourOk: !!hourHit,
-            minOk: !!minHit,
-            hourText: hourHit?.innerText?.trim(),
-            minText: minHit?.innerText?.trim()
-          };
-        }, schedule.hour, schedule.minute);
-        console.log('[bili] 选择时间结果:', JSON.stringify(timeRes));
-        await humanPause(600, 1000, '选定时间后', 'bili');
-      }
-
-      await page.evaluate(() => {
-        const titleInp = document.querySelector('input[placeholder="请输入稿件标题"]');
-        titleInp?.scrollIntoView({ block: 'center' });
-        titleInp?.click();
-      });
-      await humanPause(500, 800, '关闭时间下拉', 'bili');
-    } catch (e) {
-      console.warn('[bili] 设置定时发布异常:', String(e?.message || e).slice(0, 120));
-    }
+    await applyBilibiliSchedule(page, human, schedule);
   }
 
-  await safeShot(page, `${shotDir}/bili_before_draft.png`, { fullPage: true });
-  await humanPause(2500, 4500, '点存草稿前', 'bili');
-  const clickedDraft = await page.evaluate(() => {
-    const labels = new Set(['存草稿', '保存草稿', '保存为草稿']);
-    const compact = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
-    // Prefer the smallest leaf whose compact text is exactly a draft label
-    // (avoid parent nodes that also contain「立即投稿」).
-    const candidates = Array.from(
-      document.querySelectorAll('button, [role="button"], a, span'),
-    ).filter((el) => labels.has(compact(el)));
-    candidates.sort((a, b) => compact(a).length - compact(b).length || a.childElementCount - b.childElementCount);
-    const hit = candidates[0];
-    if (!hit) {
-      const sample = Array.from(document.querySelectorAll('button, [role="button"], span'))
-        .map((el) => (el.innerText || '').replace(/\s+/g, ' ').trim())
-        .filter((t) => /草稿|保存|投稿/.test(t))
-        .slice(0, 10);
-      return { ok: false, reason: 'no draft button', sample };
-    }
-    const clickable =
-      labels.has(compact(hit)) && hit.matches('button, [role="button"], a')
-        ? hit
-        : hit.closest('button, [role="button"], a') || hit;
-    // If closest button also contains 立即投稿, click the leaf instead.
-    const target =
-      /立即投稿/.test(compact(clickable)) && !labels.has(compact(clickable)) ? hit : clickable;
-    target.scrollIntoView({ block: 'center' });
-    target.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
-    target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-    target.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
-    target.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
-    target.click();
-    return { ok: true, text: compact(target).slice(0, 40) };
-  });
+  await safeShot(page, `${shotDir}/bili_before_draft.png`);
+  await human.pause(1800, 3200, '点存草稿前');
+
+  // Step A: Always save draft FIRST for durable backup
+  const clickedDraft = await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const labels = new Set(['存草稿', '保存草稿', '保存为草稿']);
+        const compact = (el) => (el.innerText || el.textContent || '').replace(/\s+/g, '').trim();
+        const candidates = Array.from(document.querySelectorAll('button, [role="button"], a, span')).filter((el) =>
+          labels.has(compact(el)),
+        );
+        candidates.sort((a, b) => compact(a).length - compact(b).length || a.childElementCount - b.childElementCount);
+        const hit = candidates[0];
+        if (!hit) return null;
+        const clickable =
+          labels.has(compact(hit)) && hit.matches('button, [role="button"], a')
+            ? hit
+            : hit.closest('button, [role="button"], a') || hit;
+        const target = /立即投稿/.test(compact(clickable)) && !labels.has(compact(clickable)) ? hit : clickable;
+        const r = target.getBoundingClientRect();
+        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      }),
+    { kind: 'button', step: 'bili_save_draft' },
+  );
   console.log('存草稿点击:', JSON.stringify(clickedDraft));
-  await humanPause(2000, 3500);
-  await page.evaluate(() => {
-    const ok = Array.from(document.querySelectorAll('button, [role="button"], span')).find((b) => {
-      const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
-      return t === '确定' || t === '确认' || t === '知道了';
-    });
-    ok?.click();
-  });
+
+  await human.pause(1800, 3000);
+  await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const ok = Array.from(document.querySelectorAll('[role="dialog"] button, .bcc-dialog button, button')).find((b) => {
+          const dlg = b.closest('[role="dialog"], .bcc-dialog, .bcc-dialog__wrap');
+          // Never click 「确定」 on an accidental 「确定要离开吗？」 leave-confirmation dialog!
+          if (dlg && /离开|不会保存/.test(dlg.innerText || '')) return false;
+          const t = (b.innerText || '').replace(/\s+/g, ' ').trim();
+          return (t === '确定' || t === '确认' || t === '知道了') && b.getBoundingClientRect().width > 0;
+        });
+        if (!ok) return null;
+        const r = ok.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }),
+    { kind: 'button', step: 'bili_confirm_draft_modal' },
+  );
 
   let saved = false;
   for (let w = 0; w < 25; w++) {
-    await humanPause(800, 1400);
+    await human.pause(750, 1250);
     const state = await page.evaluate((expectTitle) => {
       const nodes = Array.from(
-        document.querySelectorAll(
-          '[class*="toast"], [class*="message"], .bcc-snackbar, .bcc-message, .bcc-notification, .success',
-        ),
+        document.querySelectorAll('[class*="toast"], [class*="message"], .bcc-snackbar, .bcc-message, .bcc-notification, .success'),
       );
       const toast = nodes.map((t) => t.innerText?.trim()).filter(Boolean).join(' | ');
       const href = location.href || '';
@@ -918,7 +1427,44 @@ try {
   }
   await safeShot(page, `${shotDir}/bili_after_draft.png`);
   console.log(saved ? 'BILIBILI_DRAFT_DONE' : 'BILIBILI_DRAFT_UNCONFIRMED_CHECK_MANAGER');
-  console.log('spaceId', task.spaceId);
+
+  // Step B (mode=ready): Reopen the newly saved draft into the edit tab and keep open!
+  if (mode === 'ready') {
+    const reopenRes = await reopenBilibiliDraftForReady(task, page, human, title);
+    const reopened = reopenRes.reopened;
+    if (reopenRes.page && reopenRes.page !== page) {
+      page = reopenRes.page;
+      human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag: 'bili' });
+    }
+    if (reopened && schedule) {
+      await applyBilibiliSchedule(page, human, schedule);
+    }
+    await human.scrollToTop();
+    await human.pause(450, 800, '回顶便于核对');
+    await safeShot(page, `${shotDir}/bili_ready_open.png`);
+    console.log(reopened ? 'BILIBILI_READY_REOPENED' : 'BILIBILI_READY_DRAFT_LIST_FALLBACK');
+    console.log('spaceId', task.spaceId);
+    telemetry.emitReport({
+      status: reopened ? 'ready_reopened' : 'ready_draft_list_fallback',
+      url: await page.url(),
+      draftBackedUp: saved,
+      resultFile: job.resultFile,
+    });
+  } else {
+    console.log('spaceId', task.spaceId);
+    telemetry.emitReport({
+      status: saved ? 'draft_saved' : 'draft_unconfirmed',
+      url: await page.url(),
+      draftBackedUp: saved,
+      resultFile: job.resultFile,
+    });
+  }
 } finally {
-  await task.finish({ keep: job.keepOpen ? [page.label || 'p1'] : [] });
+  await finalizePublishTab({
+    task,
+    page,
+    keepCurrent: mode === 'ready' || Boolean(job.keepOpen),
+    existingLabels,
+    handoffForUser,
+  });
 }

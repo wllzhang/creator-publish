@@ -9,12 +9,16 @@ import { parseArgs } from '../runtime/lib/cli_args.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 
-test('runtime/run.mjs --help exits 0 and documents all supported platforms', () => {
+test('runtime/run.mjs --help exits 0 and documents all supported platforms and ready/audit modes', () => {
   const r = spawnSync(process.execPath, [path.join(ROOT, 'runtime', 'run.mjs'), '--help'], {
     encoding: 'utf8',
     timeout: 10_000,
   });
   assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /--audit-fingerprint/);
+  assert.match(r.stdout, /--space-name/);
+  assert.match(r.stdout, /--human-preset/);
+  assert.match(r.stdout, /ready \(default\)/);
   for (const platform of [
     'douyin',
     'bilibili',
@@ -29,6 +33,56 @@ test('runtime/run.mjs --help exits 0 and documents all supported platforms', () 
     'wechat_mp',
   ]) {
     assert.match(r.stdout, new RegExp(`\\b${platform}\\b`));
+  }
+});
+
+test('runtime/write_job.mjs defaults social platforms to ready+keepOpen and forwards space/human/fingerprint flags', () => {
+  const tmpOut = path.join(ROOT, '.tmp-test-job.json');
+  try {
+    const r = spawnSync(
+      process.execPath,
+      [
+        path.join(ROOT, 'runtime', 'write_job.mjs'),
+        '--platform',
+        'douyin',
+        '--profile-id',
+        'Profile 2',
+        '--video',
+        path.join(ROOT, 'package.json'),
+        '--title',
+        'Ready Mode Test',
+        '--space-name',
+        'publish-demo',
+        '--human-preset',
+        'careful',
+        '--cover-vertical',
+        path.join(ROOT, 'README.md'),
+        '--cover-horizontal',
+        path.join(ROOT, 'SKILL.md'),
+        '--cover-crop',
+        '3:4',
+        '--allow-fingerprint-risk',
+        '--out',
+        tmpOut,
+      ],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    assert.equal(r.status, 0, r.stderr);
+    const job = JSON.parse(fs.readFileSync(tmpOut, 'utf8'));
+    assert.equal(job.mode, 'ready');
+    assert.equal(job.keepOpen, true);
+    assert.equal(job.spaceName, 'publish-demo');
+    assert.equal(job.humanPreset, 'careful');
+    assert.equal(job.allowFingerprintRisk, true);
+    assert.ok(job.coverVertical.endsWith('README.md'));
+    assert.ok(job.coverHorizontal.endsWith('SKILL.md'));
+    assert.equal(job.coverCrop, '3:4');
+  } finally {
+    try {
+      fs.unlinkSync(tmpOut);
+    } catch {
+      /* ignore */
+    }
   }
 });
 

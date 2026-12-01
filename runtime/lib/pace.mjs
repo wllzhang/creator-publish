@@ -1,8 +1,17 @@
-/** 拟人随机停顿（ego 脚本共用） */
+/**
+ * 拟人随机停顿与兼容层（委托给 CloakBrowser 级行为引擎 human_ego.mjs）。
+ */
+import {
+  getHumanSession,
+  randLog,
+  sleep,
+  splitHumanPhrases,
+} from './human_ego.mjs';
+
 export function humanPause(minMs, maxMs, label = '', tag = 'pace') {
-  const ms = Math.floor(minMs + Math.random() * Math.max(0, maxMs - minMs));
+  const ms = Math.round(randLog([Math.max(10, minMs), Math.max(minMs + 10, maxMs)]));
   if (label) console.log(`[${tag}] ${label} → ${ms}ms`);
-  return new Promise((r) => setTimeout(r, ms));
+  return sleep(ms);
 }
 
 /** Small random offset around a point (pixels). */
@@ -16,85 +25,42 @@ export function jitterXY(x, y, radius = 6) {
 }
 
 /**
- * Mouse click with slight position jitter (+ optional pre-move pause).
- * Prefer this over raw `page.mouse.click` for UI actions.
+ * Stateful curved mouse move + realistic press-hold click (isTrusted=true).
  */
-export async function humanMouseClick(page, x, y, { radius = 6, tag = 'pace' } = {}) {
-  const p = jitterXY(x, y, radius);
-  if (typeof page.mouse?.move === 'function') {
-    await page.mouse.move(p.x, p.y);
-    await humanPause(80, 220, '', tag);
-  }
-  await page.mouse.click(p.x, p.y);
+export async function humanMouseClick(page, x, y, { radius = 5, tag = 'pace', kind = 'button', preset = 'default' } = {}) {
+  const human = getHumanSession(page, { preset, tag });
+  await human.clickPoint(x, y, { radius, kind });
 }
 
 /**
- * Click a CSS selector near its visual center with jitter.
- * Falls back to `page.click` when the element has no usable box.
+ * Scroll element into viewport via physical wheel notches, then click near its visual box.
  */
-export async function humanClickSelector(page, selector, { radius = 5, tag = 'pace' } = {}) {
-  const box = await page.evaluate((sel) => {
-    const el = document.querySelector(sel);
-    if (!el) return null;
-    el.scrollIntoView({ block: 'center' });
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return null;
-    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-  }, selector);
-  if (!box) {
-    await page.click(selector);
-    return false;
-  }
-  await humanPause(100, 280, '', tag);
-  await humanMouseClick(page, box.x, box.y, { radius, tag });
-  return true;
+export async function humanClickSelector(page, selector, { radius = 4, tag = 'pace', kind = 'button', preset = 'default' } = {}) {
+  const human = getHumanSession(page, { preset, tag });
+  const getBox = () =>
+    page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return null;
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    }, selector);
+
+  const res = await human.clickWithScroll(getBox, { kind, step: `selector:${selector}` });
+  if (res.ok) return true;
+  await page.click(selector);
+  return false;
 }
 
-/**
- * Split long text into phrase-sized chunks (punctuation / whitespace aware).
- * Short strings stay as a single chunk.
- */
-export function splitHumanChunks(text, { min = 6, max = 18 } = {}) {
-  const s = String(text || '');
-  if (!s) return [];
-  if (s.length <= min) return [s];
-
-  const parts = s.split(/([，。！？；、,.!?;:\n\r]+|\s+)/).filter((p) => p.length);
-  const chunks = [];
-  let buf = '';
-  const nextLimit = () => min + Math.floor(Math.random() * (max - min + 1));
-  let limit = nextLimit();
-
-  for (const part of parts) {
-    if (!buf || (buf + part).length <= limit) {
-      buf += part;
-      if (buf.length >= limit) {
-        chunks.push(buf);
-        buf = '';
-        limit = nextLimit();
-      }
-      continue;
-    }
-    chunks.push(buf);
-    buf = part;
-    limit = nextLimit();
-  }
-  if (buf) chunks.push(buf);
-  return chunks;
+export function splitHumanChunks(text, { min = 4, max = 12 } = {}) {
+  return splitHumanPhrases(text, { min, max });
 }
 
-/**
- * Insert text in human-sized chunks with random pauses between them.
- * Uses `insertText` (IME-friendly) rather than per-key `type`.
- */
 export async function humanInsertText(
   page,
   text,
-  { tag = 'pace', minPause = 120, maxPause = 420, minChunk = 6, maxChunk = 18 } = {},
+  { tag = 'pace', minChunk = 4, maxChunk = 12, preset = 'default' } = {},
 ) {
-  const chunks = splitHumanChunks(text, { min: minChunk, max: maxChunk });
-  for (let i = 0; i < chunks.length; i++) {
-    await page.keyboard.insertText(chunks[i]);
-    if (i < chunks.length - 1) await humanPause(minPause, maxPause, '', tag);
-  }
+  const human = getHumanSession(page, { preset, tag });
+  await human.insertText(text, { minChunk, maxChunk });
 }
