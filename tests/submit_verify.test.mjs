@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  normalizeFeedbackTexts,
+  isFanqieLoginUrl,
+  isFanqieDraftOrEditorUrl,
+  isFanqieManageUrl,
+  isFanqieLeftEditorToWriterUrl,
+  classifyFanqieFeedback,
+  evaluateFanqieSubmitSnapshot,
+  finalizeFanqieSubmitTimeout,
+  resolveNovelSubmitExitCode,
+  resolvePublishMode,
+  enforceSubmitResultExitCode,
+} from '../runtime/lib/submit_verify.mjs';
+
+test('fanqie URL classifiers distinguish editor/draft-box, manage page, and login redirects', () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950?enter_from=NEWCHAPTER_1';
+  const newEditorUrl = 'https://fanqienovel.com/main/writer/publish-short/?enter_from=NEWCHAPTER_1';
+  const draftBoxUrl = 'https://fanqienovel.com/main/writer/short-draft';
+  const manageUrl = 'https://fanqienovel.com/main/writer/short-manage';
+  const loginUrl = 'https://passport.fanqienovel.com/login?next=xxx';
+
+  assert.equal(isFanqieDraftOrEditorUrl(editorUrl), true);
+  assert.equal(isFanqieDraftOrEditorUrl(newEditorUrl), true);
+  assert.equal(isFanqieDraftOrEditorUrl(draftBoxUrl), true);
+  assert.equal(isFanqieDraftOrEditorUrl(manageUrl), false);
+
+  assert.equal(isFanqieManageUrl(manageUrl), true);
+  assert.equal(isFanqieManageUrl('https://fanqienovel.com/main/writer/book-manage'), true);
+  assert.equal(isFanqieManageUrl(editorUrl), false);
+  assert.equal(isFanqieManageUrl(draftBoxUrl), false);
+  assert.equal(isFanqieManageUrl(loginUrl), false);
+
+  assert.equal(isFanqieLoginUrl(loginUrl), true);
+  assert.equal(isFanqieLoginUrl(manageUrl), false);
+
+  assert.equal(isFanqieLeftEditorToWriterUrl('https://fanqienovel.com/main/writer/short-story'), true);
+  assert.equal(isFanqieLeftEditorToWriterUrl(editorUrl), false);
+  assert.equal(isFanqieLeftEditorToWriterUrl(draftBoxUrl), false);
+});
+
+test('Issue #6 regression: Fanqie daily limit Toast while stuck on /publish-short/<id> returns rate_limited & submitted=false', () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950?enter_from=NEWCHAPTER_1';
+
+  for (const toast of [
+    '今日发布短故事已达上限，请明日再试',
+    '单日最多发布5篇短故事',
+    '已达到今日发布次数限制',
+    '操作过于频繁，请稍后再试',
+  ]) {
+    const verdict = evaluateFanqieSubmitSnapshot({
+      url: editorUrl,
+      toasts: [toast],
+      errorToasts: [toast],
+      modals: [],
+      bodyText: '短故事编辑页 存草稿 下一步',
+      confirmModalVisible: false,
+      confirmClicked: true,
+    });
+    assert.equal(verdict.state, 'rate_limited', `expected rate_limited for toast: ${toast}`);
+    assert.equal(verdict.message, toast);
+  }
+});
+
+test('Issue #6 regression: silent timeout still on /publish-short/<id> or /short-draft refuses submitted=true', () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950?enter_from=NEWCHAPTER_1';
+  const pending = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    toasts: ['草稿已自动保存'],
+    errorToasts: [],
+    modals: [],
+    bodyText: '短故事正文 存草稿 下一步',
+    confirmModalVisible: false,
+    confirmClicked: true,
+  });
+  assert.equal(pending.state, 'pending');
+  assert.equal(pending.reason, 'still_on_draft_editor');
+
+  const timedOut = finalizeFanqieSubmitTimeout({
+    lastSnapshot: { url: editorUrl, toasts: ['草稿已自动保存'], bodyText: '短故事正文' },
+    collectedToasts: ['草稿已自动保存'],
+    confirmClicked: true,
+    timeoutMs: 20000,
+  });
+  assert.equal(timedOut.status, 'submit_unconfirmed');
+  assert.equal(timedOut.submitted, false);
+  assert.match(timedOut.error, /草稿\/编辑页/);
+  assert.match(timedOut.error, /publish-short\/7714642053920997950/);
+
+  // Draft box URL with sidebar text "已发布 / 审核中" MUST NOT falsely report submitted
+  const draftBoxSnap = evaluateFanqieSubmitSnapshot({
+    url: 'https://fanqienovel.com/main/writer/short-draft',
+    toasts: [],
+    errorToasts: [],
+    modals: [],
+    bodyText: '短故事草稿箱 作品管理 已发布 审核中',
+    confirmModalVisible: false,
+    confirmClicked: true,
+  });
+  assert.equal(draftBoxSnap.state, 'pending');
+});
+
+test('Fanqie error/validation toasts, failed confirm click, and session expiry fail closed', () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950';
+
+  const errVerdict = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    toasts: ['标题包含敏感词，请修改后重试'],
+    errorToasts: ['标题包含敏感词，请修改后重试'],
+    confirmClicked: true,
+  });
+  assert.equal(errVerdict.state, 'failed');
+  assert.equal(errVerdict.message, '标题包含敏感词，请修改后重试');
+
+  const styledErrVerdict = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    toasts: ['当前短故事状态不允许提交'],
+    errorToasts: ['当前短故事状态不允许提交'],
+    confirmClicked: true,
+  });
+  assert.equal(styledErrVerdict.state, 'failed');
+
+  const unclicked = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    confirmClicked: false,
+  });
+  assert.equal(unclicked.state, 'failed');
+  assert.equal(unclicked.reason, 'confirm_button_not_clicked');
+
+  const expired = evaluateFanqieSubmitSnapshot({
+    url: 'https://passport.fanqienovel.com/login',
+    confirmClicked: true,
+  });
+  assert.equal(expired.state, 'failed');
+  assert.equal(expired.reason, 'session_expired_login_redirect');
+});
+
+test('Fanqie real success signals confirm submitted only when free of error/rate-limit feedback', () => {
+  // 1. Redirected to short-manage
+  const redirected = evaluateFanqieSubmitSnapshot({
+    url: 'https://fanqienovel.com/main/writer/short-manage',
+    toasts: [],
+    errorToasts: [],
+    modals: [],
+    bodyText: '短故事管理 审核中',
+    confirmModalVisible: false,
+    confirmClicked: true,
+  });
+  assert.equal(redirected.state, 'submitted');
+  assert.equal(redirected.reason, 'redirected_to_manage');
+
+  // 2. Explicit publish success toast/receipt after confirm modal closes
+  const receipt = evaluateFanqieSubmitSnapshot({
+    url: 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950',
+    toasts: ['发布成功'],
+    errorToasts: [],
+    modals: [],
+    bodyText: '发布成功',
+    confirmModalVisible: false,
+    confirmClicked: true,
+  });
+  assert.equal(receipt.state, 'submitted');
+  assert.equal(receipt.reason, 'explicit_success_receipt');
+
+  // 3. Benign draft-save toast must NOT count as publish success
+  const benign = classifyFanqieFeedback({
+    toasts: ['草稿保存成功', '封面上传成功'],
+    errorToasts: [],
+    modals: [],
+    bodyText: '编辑短故事',
+  });
+  assert.equal(benign.kind, 'none');
+
+  // 4. Pre-confirm actionable agreement/check modals must NOT trigger false error abort
+  const preConfirm = classifyFanqieFeedback({
+    toasts: [],
+    errorToasts: [],
+    modals: ['请先阅读并同意以下内容检测协议，避免存在违规词。我已阅读并同意'],
+    bodyText: '',
+    phase: 'pre_confirm',
+  });
+  assert.equal(preConfirm.kind, 'none');
+
+  // 5. But rate-limit modal even in pre_confirm MUST abort immediately
+  const preLimit = classifyFanqieFeedback({
+    toasts: [],
+    errorToasts: [],
+    modals: ['提交确认：今日发布短故事已达上限，请明日再试'],
+    bodyText: '',
+    phase: 'pre_confirm',
+  });
+  assert.equal(preLimit.kind, 'rate_limited');
+});
+
+test('finalizeFanqieSubmitTimeout preserves earlier captured rate-limit toast even if it vanished before timeout', () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950';
+  const verdict = finalizeFanqieSubmitTimeout({
+    lastSnapshot: { url: editorUrl, toasts: [], errorToasts: [], modals: [], bodyText: '' },
+    collectedToasts: ['今日发布次数已达上限，请明日再试'],
+    collectedErrorToasts: ['今日发布次数已达上限，请明日再试'],
+    confirmClicked: true,
+  });
+  assert.equal(verdict.status, 'rate_limited');
+  assert.equal(verdict.submitted, false);
+  assert.equal(verdict.error, '今日发布次数已达上限，请明日再试');
+});
+
+test('resolveNovelSubmitExitCode, resolvePublishMode, and enforceSubmitResultExitCode fail closed', () => {
+  assert.equal(resolveNovelSubmitExitCode({ status: 'submitted', submitted: true, submitRequested: true }), 0);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'submitted', submitted: false, submitRequested: true }), 1);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'rate_limited', submitted: false, submitRequested: true }), 1);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'submit_unconfirmed', submitted: false, submitRequested: true }), 1);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'ready_for_review', submitted: false, submitRequested: true }), 1);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'ready_for_review', submitted: false, submitRequested: false }), 0);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'not_logged_in', submitted: false, submitRequested: true }), 4);
+  assert.equal(resolveNovelSubmitExitCode({ status: 'stopped_user_control', submitted: false, submitRequested: true }), 5);
+
+  assert.deepEqual(resolvePublishMode({}), { mode: 'draft', submit: false });
+  assert.deepEqual(resolvePublishMode({ submit: true }), { mode: 'submit', submit: true });
+  assert.deepEqual(resolvePublishMode({ mode: 'submit' }), { mode: 'submit', submit: true });
+  assert.deepEqual(resolvePublishMode({ mode: 'draft', submit: true }), { mode: 'draft', submit: false });
+  assert.throws(() => resolvePublishMode({ mode: 'ready' }), /invalid --mode/);
+
+  assert.deepEqual(normalizeFeedbackTexts([' a ', 'a', '', '\u200b b  c ']), ['a', 'b c']);
+
+  const tmpFile = path.join(os.tmpdir(), `cp-submit-verify-${Date.now()}.json`);
+  try {
+    // Missing result file with exitCode 0 when submitRequested -> force exit 1
+    const missing = enforceSubmitResultExitCode({ exitCode: 0, resultPath: tmpFile, submitRequested: true });
+    assert.equal(missing.exitCode, 1);
+    assert.equal(missing.forcedFailure, true);
+
+    // Result file with status=rate_limited & exitCode 0 -> force exit 1
+    fs.writeFileSync(tmpFile, JSON.stringify({ status: 'rate_limited', submitted: false }), 'utf8');
+    const badStatus = enforceSubmitResultExitCode({ exitCode: 0, resultPath: tmpFile, submitRequested: true });
+    assert.equal(badStatus.exitCode, 1);
+    assert.equal(badStatus.forcedFailure, true);
+
+    // Result file with status=submitted & submitted=true -> allow exit 0
+    fs.writeFileSync(tmpFile, JSON.stringify({ status: 'submitted', submitted: true }), 'utf8');
+    const ok = enforceSubmitResultExitCode({ exitCode: 0, resultPath: tmpFile, submitRequested: true });
+    assert.equal(ok.exitCode, 0);
+    assert.equal(ok.forcedFailure, false);
+
+    // Draft mode ignores submit check
+    fs.writeFileSync(tmpFile, JSON.stringify({ status: 'ready_for_review', submitted: false }), 'utf8');
+    const draftOk = enforceSubmitResultExitCode({ exitCode: 0, resultPath: tmpFile, submitRequested: false });
+    assert.equal(draftOk.exitCode, 0);
+    assert.equal(draftOk.forcedFailure, false);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch {}
+  }
+});

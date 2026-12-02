@@ -1,0 +1,449 @@
+/**
+ * Pure post-submit verification, Toast/Modal error classification, and fail-closed
+ * CLI exit-code guards for Ego submit-capable adapters (`fanqie_short`, `ximalaya_audio`, etc.).
+ *
+ * Designed to prevent false-positive `submitted: true` reports when a platform rejects
+ * submission via ephemeral Toast (e.g. daily quota limit) or leaves the page on the draft editor.
+ */
+import fs from 'node:fs';
+
+const FANQIE_CONFIRM_DIALOG_RE = /提交确认/;
+const FANQIE_ACTIONABLE_MODAL_RE = /提交确认|我已阅读并同意|仅基础检测|继续发布/;
+
+const BENIGN_FANQIE_TOAST_RE =
+  /^(?:(?:草稿)?(?:自动)?保存成功|已(?:自动)?保存(?:草稿)?|存草稿成功|已存(?:至)?草稿箱?|封面上传成功|上传成功|操作成功)[！!。.,，\s]*$/;
+
+const RATE_LIMIT_RE =
+  /(?:单日|今日|每日|每天|当日|当天|本日|本周|每月|发布|提交|投稿).{0,12}(?:上限|限额|限制|最多|已满|超限)|(?:达到|已达|超过|超出).{0,10}(?:上限|限额|限制|次数)|最多(?:发布|提交|发表)\s*\d+|限流|超限|频率(?:过快|过高)|操作(?:过于)?频繁|提交(?:过于)?频繁|请?(?:明日|明天|次日)(?:再试|重试)|请稍后(?:再试|重试)|rate[\s_-]?limit|daily[\s_-]?limit|quota\s*exceeded|too\s*many\s*(?:requests|submissions|posts)/i;
+
+const FANQIE_ERROR_FEEDBACK_RE =
+  /(?:发布|提交|投稿|校验|检测|审核|请求|保存|操作)失败|未通过(?:审核|检测)?|审核不通过|存在(?:违规|敏感|风险)|包含(?:违规|敏感)|敏感词|违规|涉黄|涉政|抄袭|查重|字数(?:不足|不够|过少|超限|超过)|不能(?:少于|超过|发布|提交)|不可(?:发布|提交)|无法(?:发布|提交)|禁止(?:发布|提交)|无(?:发布|操作)?权限|暂无权限|账号(?:异常|受限|封禁)|实名认证|系统(?:繁忙|异常|错误)|服务(?:繁忙|异常|错误)|网络(?:异常|错误)|参数错误|请先(?:填写|选择|上传|勾选|完成|绑定|认证)|请完善|不能为空|必填/i;
+
+const FANQIE_STRONG_SUCCESS_RE =
+  /(?:作品|短故事|短篇|文章|内容)?(?:发布成功|提交审核成功|投稿成功)|已提交审核|作品已提交(?:审核)?/;
+
+const FANQIE_SUBMIT_OK_TOAST_RE = /(?:^|[^\u4e00-\u9fa5A-Za-z0-9])提交成功(?:[！!。.,，]|$)/;
+const FANQIE_NON_PUBLISH_SUCCESS_CONTEXT_RE = /草稿|保存|上传|封面|反馈|举报/;
+
+/**
+ * Normalize and deduplicate UI feedback text arrays (toasts, alerts, modals).
+ */
+export function normalizeFeedbackTexts(items) {
+  const list = Array.isArray(items) ? items : items != null ? [items] : [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of list) {
+    const s = String(raw || '')
+      .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!s || seen.has(s)) continue;
+    seen.add(s);
+    out.push(s);
+  }
+  return out;
+}
+
+export function sanitizeFanqieBodyText(rawBody) {
+  return String(rawBody || '')
+    .replace(/番茄审核工作时间[^\n]*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function isFanqieLoginUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    return /^passport\.fanqienovel\.com$/i.test(u.hostname) || /\/login(?:\/|$)/i.test(u.pathname);
+  } catch {
+    return /passport\.fanqienovel\.com|\/login(?:\/|\?|$)/i.test(s);
+  }
+}
+
+export function isFanqieDraftOrEditorUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    return /\/publish-short(?:\/|$)|\/short-draft(?:\/|$)|\/draft(?:\/|$)/i.test(u.pathname);
+  } catch {
+    return /publish-short|short-draft|\/draft(?:\/|\?|$)/i.test(s);
+  }
+}
+
+export function isFanqieManageUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s || isFanqieLoginUrl(s) || isFanqieDraftOrEditorUrl(s)) return false;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)fanqienovel\.com$/i.test(u.hostname)) return false;
+    return /\/short-manage(?:\/|$)|\/short[-_]story[-_]manage(?:\/|$)|\/book-manage(?:\/|$)|\/publish[-_]success(?:\/|$)/i.test(
+      u.pathname,
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isFanqieLeftEditorToWriterUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s || isFanqieLoginUrl(s) || isFanqieDraftOrEditorUrl(s)) return false;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)fanqienovel\.com$/i.test(u.hostname)) return false;
+    return /^\/main\/writer\//i.test(u.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isFanqieSuccessText(text, { allowGenericSubmitOk = false } = {}) {
+  const s = String(text || '').trim();
+  if (!s || BENIGN_FANQIE_TOAST_RE.test(s)) return false;
+  if (FANQIE_STRONG_SUCCESS_RE.test(s)) return true;
+  if (
+    allowGenericSubmitOk &&
+    FANQIE_SUBMIT_OK_TOAST_RE.test(s) &&
+    !FANQIE_NON_PUBLISH_SUCCESS_CONTEXT_RE.test(s)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Classify visible Fanqie toasts, error-styled toasts, modals, and body text into:
+ *   - `{ kind: 'rate_limited', message, source }`
+ *   - `{ kind: 'error', message, source }`
+ *   - `{ kind: 'success_receipt', message, source }`
+ *   - `{ kind: 'none', message: '', source: null }`
+ */
+export function classifyFanqieFeedback({
+  toasts = [],
+  errorToasts = [],
+  modals = [],
+  bodyText = '',
+  phase = 'post_confirm',
+} = {}) {
+  const normToasts = normalizeFeedbackTexts(toasts);
+  const normErrorToasts = normalizeFeedbackTexts(errorToasts);
+  const normModals = normalizeFeedbackTexts(modals);
+  const cleanBody = sanitizeFanqieBodyText(bodyText);
+
+  const nonBenignToasts = normToasts.filter((t) => !BENIGN_FANQIE_TOAST_RE.test(t));
+  const nonBenignErrorToasts = normErrorToasts.filter((t) => !BENIGN_FANQIE_TOAST_RE.test(t));
+
+  // 1. Rate-limit / daily quota check (highest priority across toasts and modals)
+  for (const t of [...nonBenignErrorToasts, ...nonBenignToasts]) {
+    if (RATE_LIMIT_RE.test(t)) {
+      return { kind: 'rate_limited', message: t, source: 'toast' };
+    }
+  }
+  for (const m of normModals) {
+    if (RATE_LIMIT_RE.test(m)) {
+      return { kind: 'rate_limited', message: m.slice(0, 240), source: 'modal' };
+    }
+  }
+
+  // 2. Explicit error/warning styled toasts
+  for (const t of nonBenignErrorToasts) {
+    if (!isFanqieSuccessText(t, { allowGenericSubmitOk: true })) {
+      return { kind: 'error', message: t, source: 'error_toast' };
+    }
+  }
+
+  // 3. Neutral-styled toasts containing error/rejection text
+  for (const t of nonBenignToasts) {
+    if (FANQIE_ERROR_FEEDBACK_RE.test(t) && !isFanqieSuccessText(t, { allowGenericSubmitOk: true })) {
+      return { kind: 'error', message: t, source: 'toast' };
+    }
+  }
+
+  // 4. Error modals (skip benign confirm dialog or pre-confirm actionable progression modals)
+  for (const m of normModals) {
+    if (phase === 'pre_confirm' && FANQIE_ACTIONABLE_MODAL_RE.test(m)) continue;
+    if (phase === 'post_confirm' && FANQIE_CONFIRM_DIALOG_RE.test(m) && !FANQIE_ERROR_FEEDBACK_RE.test(m)) {
+      continue;
+    }
+    if (FANQIE_ERROR_FEEDBACK_RE.test(m) && !isFanqieSuccessText(m, { allowGenericSubmitOk: true })) {
+      return { kind: 'error', message: m.slice(0, 240), source: 'modal' };
+    }
+  }
+
+  // 5. Explicit publish-success receipt (only when zero rate-limit / error signals exist)
+  for (const t of nonBenignToasts) {
+    if (isFanqieSuccessText(t, { allowGenericSubmitOk: true })) {
+      return { kind: 'success_receipt', message: t, source: 'toast' };
+    }
+  }
+  for (const m of normModals) {
+    if (FANQIE_CONFIRM_DIALOG_RE.test(m)) continue;
+    if (isFanqieSuccessText(m, { allowGenericSubmitOk: true })) {
+      return { kind: 'success_receipt', message: m.slice(0, 240), source: 'modal' };
+    }
+  }
+  if (isFanqieSuccessText(cleanBody, { allowGenericSubmitOk: false })) {
+    const match = cleanBody.match(FANQIE_STRONG_SUCCESS_RE);
+    return { kind: 'success_receipt', message: match ? match[0] : '发布成功', source: 'body' };
+  }
+
+  return { kind: 'none', message: '', source: null };
+}
+
+/**
+ * Evaluate a single DOM/URL snapshot after (or before) Fanqie final submission confirmation.
+ * Returns `{ state: 'submitted' | 'rate_limited' | 'failed' | 'pending', reason, message, feedback }`.
+ */
+export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
+  const {
+    url = '',
+    toasts = [],
+    errorToasts = [],
+    modals = [],
+    bodyText = '',
+    confirmModalVisible = false,
+    confirmClicked = true,
+    phase = 'post_confirm',
+  } = snapshot;
+
+  if (phase === 'post_confirm' && confirmClicked === false) {
+    return {
+      state: 'failed',
+      reason: 'confirm_button_not_clicked',
+      message: '未能点击「提交确认」弹窗中的「确定」按钮',
+      feedback: { kind: 'none', message: '', source: null },
+    };
+  }
+
+  if (isFanqieLoginUrl(url)) {
+    return {
+      state: 'failed',
+      reason: 'session_expired_login_redirect',
+      message: `提交过程中跳转至登录页（会话已失效）: ${url}`,
+      feedback: { kind: 'none', message: '', source: null },
+    };
+  }
+
+  const feedback = classifyFanqieFeedback({ toasts, errorToasts, modals, bodyText, phase });
+  if (feedback.kind === 'rate_limited') {
+    return {
+      state: 'rate_limited',
+      reason: 'platform_rate_limited',
+      message: feedback.message,
+      feedback,
+    };
+  }
+  if (feedback.kind === 'error') {
+    return {
+      state: 'failed',
+      reason: 'platform_error_feedback',
+      message: feedback.message,
+      feedback,
+    };
+  }
+
+  if (isFanqieManageUrl(url)) {
+    return {
+      state: 'submitted',
+      reason: 'redirected_to_manage',
+      message: `已跳转至番茄短篇管理页: ${url}`,
+      feedback,
+    };
+  }
+
+  if (feedback.kind === 'success_receipt' && !confirmModalVisible) {
+    return {
+      state: 'submitted',
+      reason: 'explicit_success_receipt',
+      message: feedback.message,
+      feedback,
+    };
+  }
+
+  const cleanBody = sanitizeFanqieBodyText(bodyText);
+  if (
+    isFanqieLeftEditorToWriterUrl(url) &&
+    !confirmModalVisible &&
+    /(?:已发布|审核中|发布成功|作品管理)/.test(cleanBody)
+  ) {
+    return {
+      state: 'submitted',
+      reason: 'left_editor_to_writer_page',
+      message: `已离开编辑页并进入作家后台: ${url}`,
+      feedback,
+    };
+  }
+
+  return {
+    state: 'pending',
+    reason: isFanqieDraftOrEditorUrl(url) ? 'still_on_draft_editor' : 'awaiting_confirmation',
+    message: '',
+    feedback,
+  };
+}
+
+/**
+ * Produce the fail-closed terminal verdict when post-submit polling expires without confirmation.
+ */
+export function finalizeFanqieSubmitTimeout({
+  lastSnapshot = {},
+  collectedToasts = [],
+  collectedErrorToasts = [],
+  collectedModals = [],
+  confirmClicked = true,
+  timeoutMs = 20000,
+} = {}) {
+  const mergedToasts = normalizeFeedbackTexts([...collectedToasts, ...(lastSnapshot.toasts || [])]);
+  const mergedErrorToasts = normalizeFeedbackTexts([
+    ...collectedErrorToasts,
+    ...(lastSnapshot.errorToasts || []),
+  ]);
+  const mergedModals = normalizeFeedbackTexts([...collectedModals, ...(lastSnapshot.modals || [])]);
+
+  const finalCheck = evaluateFanqieSubmitSnapshot({
+    ...lastSnapshot,
+    toasts: mergedToasts,
+    errorToasts: mergedErrorToasts,
+    modals: mergedModals,
+    confirmClicked,
+    phase: 'post_confirm',
+  });
+
+  if (finalCheck.state === 'submitted') {
+    return {
+      status: 'submitted',
+      submitted: true,
+      reason: finalCheck.reason,
+      error: null,
+      toasts: mergedToasts,
+      errorToasts: mergedErrorToasts,
+    };
+  }
+
+  if (finalCheck.state === 'rate_limited' || finalCheck.state === 'failed') {
+    return {
+      status: finalCheck.state,
+      submitted: false,
+      reason: finalCheck.reason,
+      error: finalCheck.message,
+      toasts: mergedToasts,
+      errorToasts: mergedErrorToasts,
+    };
+  }
+
+  const url = String(lastSnapshot.url || '');
+  const onDraft = isFanqieDraftOrEditorUrl(url);
+  const toastHint = mergedToasts.length ? `；捕获提示: ${mergedToasts.join(' | ')}` : '';
+  const locHint = onDraft
+    ? `页面仍停留在草稿/编辑页 (${url})`
+    : url
+      ? `当前页面 (${url}) 未出现发布成功回执`
+      : '页面状态未知且未出现发布成功回执';
+
+  return {
+    status: 'submit_unconfirmed',
+    submitted: false,
+    reason: onDraft ? 'timeout_still_on_draft_editor' : 'timeout_without_confirmation',
+    error: `点击提交确认后等待 ${Math.round(timeoutMs / 1000)}s 未检测到成功跳转或发布成功回执，${locHint}${toastHint}`,
+    toasts: mergedToasts,
+    errorToasts: mergedErrorToasts,
+  };
+}
+
+/**
+ * Resolve process exit code for Fanqie / novel Ego runners (fail-closed when submit is requested).
+ */
+export function resolveNovelSubmitExitCode({ status, submitted = false, submitRequested = false } = {}) {
+  if (status === 'not_logged_in') return 4;
+  if (status === 'stopped_user_control') return 5;
+  if (submitRequested) {
+    return status === 'submitted' && submitted === true ? 0 : 1;
+  }
+  return status === 'ready_for_review' || status === 'draft' || status === 'submitted' ? 0 : 1;
+}
+
+/**
+ * Resolve `--mode draft|submit` and `--submit` consistently across novel/email CLI wrappers.
+ */
+export function resolvePublishMode(args = {}, { defaultSubmit = false } = {}) {
+  const rawMode = args.mode;
+  if (rawMode !== undefined) {
+    const m = String(rawMode).trim().toLowerCase();
+    if (m !== 'draft' && m !== 'submit') {
+      throw new Error(`invalid --mode (expected draft|submit): ${rawMode}`);
+    }
+    if (m === 'draft') {
+      return { mode: 'draft', submit: false };
+    }
+    return { mode: 'submit', submit: true };
+  }
+  const explicitSubmit = args.submit === true || String(args.submit || '').trim().toLowerCase() === 'true';
+  const submit = explicitSubmit || Boolean(defaultSubmit);
+  return { mode: submit ? 'submit' : 'draft', submit };
+}
+
+/**
+ * Defense-in-depth CLI wrapper guard: when `submitRequested` is true, refuse to exit 0
+ * unless the written result JSON explicitly confirms `submitted === true` and an accepted status.
+ */
+export function enforceSubmitResultExitCode({
+  exitCode,
+  resultPath,
+  submitRequested = false,
+  acceptedSubmitStatuses = ['submitted'],
+} = {}) {
+  let result = null;
+  let parseError = null;
+  if (resultPath && fs.existsSync(resultPath)) {
+    try {
+      const raw = fs.readFileSync(resultPath, 'utf8').trim();
+      if (raw) result = JSON.parse(raw);
+    } catch (e) {
+      parseError = String(e?.message || e);
+    }
+  }
+
+  if (!submitRequested) {
+    return { exitCode, result, forcedFailure: false, reason: null };
+  }
+
+  if (exitCode !== 0) {
+    return { exitCode, result, forcedFailure: false, reason: null };
+  }
+
+  if (parseError) {
+    return {
+      exitCode: 1,
+      result: null,
+      forcedFailure: true,
+      reason: `invalid_result_json: ${parseError}`,
+    };
+  }
+  if (!result || typeof result !== 'object') {
+    return {
+      exitCode: 1,
+      result: null,
+      forcedFailure: true,
+      reason: 'missing_result_file_after_submit',
+    };
+  }
+  if (!acceptedSubmitStatuses.includes(result.status)) {
+    return {
+      exitCode: 1,
+      result,
+      forcedFailure: true,
+      reason: `status_not_submitted:${result.status}`,
+    };
+  }
+  if (result.submitted !== true) {
+    return {
+      exitCode: 1,
+      result,
+      forcedFailure: true,
+      reason: `submitted_flag_not_true:${String(result.submitted)}`,
+    };
+  }
+  return { exitCode: 0, result, forcedFailure: false, reason: null };
+}
