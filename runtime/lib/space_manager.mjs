@@ -8,6 +8,92 @@
  * - On `handoffForUser: true` (login / CAPTCHA / 2FA), calls `task.handOff()` without `finish()`.
  */
 
+const emulatedFocusPages = new WeakSet();
+
+export function isPageFocusEmulated(page) {
+  return Boolean(page && emulatedFocusPages.has(page));
+}
+
+/**
+ * Enable Chromium Blink-level focus emulation (`Emulation.setFocusEmulationEnabled`) on an Ego Lite
+ * tab WITHOUT popping up or stealing OS foreground focus.
+ *
+ * Guardrail: when `onlyWhenVisible` is true (default), refuses to enable focus emulation if the tab
+ * is actually minimized/hidden (`document.visibilityState !== 'visible'`), avoiding an inconsistent
+ * `hidden + hasFocus=true` fingerprint contradiction.
+ */
+export async function enablePageFocusEmulation(page, { onlyWhenVisible = true } = {}) {
+  if (!page || typeof page.cdp !== 'function') {
+    return { enabled: false, reason: 'no_cdp' };
+  }
+
+  let visibilityState = null;
+  let beforeHasFocus = null;
+  if (typeof page.evaluate === 'function') {
+    try {
+      const st = await page.evaluate(() => ({
+        visibilityState: typeof document !== 'undefined' ? document.visibilityState : null,
+        hasFocus: typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : null,
+      }));
+      visibilityState = st?.visibilityState ?? null;
+      beforeHasFocus = st?.hasFocus ?? null;
+    } catch {
+      if (onlyWhenVisible) {
+        return { enabled: false, reason: 'probe_failed' };
+      }
+    }
+    if (onlyWhenVisible && visibilityState && visibilityState !== 'visible') {
+      return { enabled: false, reason: 'not_visible', visibilityState, hasFocus: beforeHasFocus };
+    }
+  }
+
+  try {
+    await page.cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
+    emulatedFocusPages.add(page);
+  } catch (err) {
+    return {
+      enabled: false,
+      reason: 'cdp_error',
+      visibilityState,
+      hasFocus: beforeHasFocus,
+      error: String(err?.message || err),
+    };
+  }
+
+  let afterHasFocus = beforeHasFocus;
+  if (typeof page.evaluate === 'function') {
+    try {
+      afterHasFocus = await page.evaluate(() =>
+        typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : true,
+      );
+    } catch {
+      /* ignore post-check errors */
+    }
+  }
+
+  return {
+    enabled: true,
+    visibilityState,
+    beforeHasFocus,
+    hasFocus: afterHasFocus,
+  };
+}
+
+/**
+ * Cleanly restore native OS focus reporting on a tab before handing it back to the user.
+ */
+export async function disablePageFocusEmulation(page) {
+  if (!page || typeof page.cdp !== 'function') return false;
+  if (!emulatedFocusPages.has(page)) return false;
+  emulatedFocusPages.delete(page);
+  try {
+    await page.cdp('Emulation.setFocusEmulationEnabled', { enabled: false });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function sanitizeSpaceName(raw, fallback = 'cp-publish') {
   const s = String(raw || '')
     .replace(/[\r\n\t]+/g, ' ')
@@ -26,6 +112,7 @@ export async function openPublishTab({
   spaceId = null,
   profileId = 'Profile 2',
   platform = 'publish',
+  emulateFocus = true,
 } = {}) {
   const resolvedName = sanitizeSpaceName(spaceName || `cp-${platform}-${Date.now()}`);
   const spaces = typeof listTaskSpaces === 'function' ? await listTaskSpaces() : [];
@@ -82,8 +169,13 @@ export async function openPublishTab({
     page = await task.newPage();
   }
 
+  let focusEmulation = { enabled: false, reason: 'disabled' };
+  if (emulateFocus) {
+    focusEmulation = await enablePageFocusEmulation(page, { onlyWhenVisible: true });
+  }
+
   console.log(
-    `[space] ${reusedSpace ? 'reused' : 'created'} spaceId=${task.spaceId} name="${task.name || resolvedName}" page=${page.label || 'p1'} preservedTabs=${existingLabels.length}`,
+    `[space] ${reusedSpace ? 'reused' : 'created'} spaceId=${task.spaceId} name="${task.name || resolvedName}" page=${page.label || 'p1'} preservedTabs=${existingLabels.length} focusEmulation=${focusEmulation.enabled ? 'on' : focusEmulation.reason}`,
   );
 
   return {
@@ -94,11 +186,13 @@ export async function openPublishTab({
     spaceName: task.name || resolvedName,
     pageLabel: page.label || 'p1',
     existingLabels,
+    focusEmulation,
   };
 }
 
 /**
  * Conclude an Ego publish tab cleanly:
+ * - Always disables CDP focus emulation before handing the tab back to the user or finishing.
  * - `handoffForUser`: hands Space control directly to the user (login/CAPTCHA) and skips `finish()`.
  * - `keepCurrent`: finishes Space with `keep: 'all'`, handing all tabs (old + new) to user ownership.
  * - `!keepCurrent`: closes ONLY this run's tab while protecting any `existingLabels` from earlier runs.
@@ -110,6 +204,9 @@ export async function finalizePublishTab({
   existingLabels = [],
   handoffForUser = false,
 } = {}) {
+  if (page) {
+    await disablePageFocusEmulation(page);
+  }
   if (!task) return { action: 'noop' };
 
   if (handoffForUser) {
@@ -153,7 +250,11 @@ export async function snapshotSpaceTabs(task) {
  * Poll briefly for a newly opened tab in `task` after clicking a draft edit trigger.
  * If a popup tab appeared, adopts it cleanly and returns it; otherwise returns null.
  */
-export async function adoptNewTabIfOpened(task, beforeSet, { waitMs = 3500, pollMs = 300 } = {}) {
+export async function adoptNewTabIfOpened(
+  task,
+  beforeSet,
+  { waitMs = 3500, pollMs = 300, emulateFocus = true } = {},
+) {
   if (!task || typeof task.tabs !== 'function' || !(beforeSet instanceof Set) || beforeSet.size === 0) return null;
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
@@ -162,6 +263,9 @@ export async function adoptNewTabIfOpened(task, beforeSet, { waitMs = 3500, poll
       const tid = tab.targetId || tab.page?.targetId || tab.label;
       if (tid && !beforeSet.has(tid)) {
         const adopted = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
+        if (emulateFocus && adopted) {
+          await enablePageFocusEmulation(adopted, { onlyWhenVisible: true });
+        }
         console.log(`[space] adopted popup tab targetId=${tid} label=${adopted?.label || '?'} url=${tab.url || ''}`);
         return adopted;
       }

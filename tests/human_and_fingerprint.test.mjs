@@ -17,14 +17,21 @@ import {
 } from '../runtime/lib/human_ego.mjs';
 import {
   evaluateFingerprintSignals,
+  runRuntimeFingerprintProbe,
   createTelemetryReporter,
   formatHumanRiskCard,
   parseReportFromOutput,
   scanCodebaseAntiPatterns,
   REPORT_PREFIX,
 } from '../runtime/lib/fingerprint_guard.mjs';
-import { sanitizeSpaceName } from '../runtime/lib/space_manager.mjs';
-import { readImageDimensions } from '../runtime/lib/ego_dom.mjs';
+import {
+  sanitizeSpaceName,
+  enablePageFocusEmulation,
+  disablePageFocusEmulation,
+  isPageFocusEmulated,
+  finalizePublishTab,
+} from '../runtime/lib/space_manager.mjs';
+import { readImageDimensions, toChannelsShortTitle } from '../runtime/lib/ego_dom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -168,6 +175,153 @@ test('space_manager: sanitizeSpaceName normalizes whitespace and enforces length
   assert.equal(sanitizeSpaceName('  publish-2026\n_demo  '), 'publish-2026 _demo');
   assert.equal(sanitizeSpaceName('', 'fallback-x'), 'fallback-x');
   assert.equal(sanitizeSpaceName('a'.repeat(120)).length, 64);
+});
+
+test('space_manager: non-intrusive CDP focus emulation enables on visible tab, skips hidden tab, and cleans up on finalize', async () => {
+  // 1. Visible unfocused tab -> enables Emulation.setFocusEmulationEnabled(true) & restores on finalize
+  const calls = [];
+  let emulated = false;
+  const visiblePage = {
+    label: 'p1',
+    async evaluate(fn) {
+      const src = String(fn);
+      if (src.includes('visibilityState')) return { visibilityState: 'visible', hasFocus: emulated };
+      return emulated;
+    },
+    async cdp(method, params) {
+      calls.push([method, params]);
+      if (method === 'Emulation.setFocusEmulationEnabled') emulated = Boolean(params?.enabled);
+    },
+  };
+
+  const res = await enablePageFocusEmulation(visiblePage);
+  assert.equal(res.enabled, true);
+  assert.equal(res.beforeHasFocus, false);
+  assert.equal(res.hasFocus, true);
+  assert.equal(isPageFocusEmulated(visiblePage), true);
+  assert.deepEqual(calls, [['Emulation.setFocusEmulationEnabled', { enabled: true }]]);
+
+  let finishedOpts = null;
+  const fakeTask = {
+    spaceId: 42,
+    async finish(opts) {
+      finishedOpts = opts;
+    },
+  };
+  await finalizePublishTab({ task: fakeTask, page: visiblePage, keepCurrent: true });
+  assert.equal(isPageFocusEmulated(visiblePage), false);
+  assert.deepEqual(calls, [
+    ['Emulation.setFocusEmulationEnabled', { enabled: true }],
+    ['Emulation.setFocusEmulationEnabled', { enabled: false }],
+  ]);
+  assert.deepEqual(finishedOpts, { keep: 'all' });
+
+  // 2. Hidden / minimized tab -> MUST NOT fake focus (avoids hidden + hasFocus=true contradiction)
+  const hiddenCalls = [];
+  const hiddenPage = {
+    async evaluate() {
+      return { visibilityState: 'hidden', hasFocus: false };
+    },
+    async cdp(method, params) {
+      hiddenCalls.push([method, params]);
+    },
+  };
+  const hiddenRes = await enablePageFocusEmulation(hiddenPage);
+  assert.equal(hiddenRes.enabled, false);
+  assert.equal(hiddenRes.reason, 'not_visible');
+  assert.equal(hiddenCalls.length, 0);
+  assert.equal(isPageFocusEmulated(hiddenPage), false);
+
+  // 3. Unreadable chrome:// page -> skips cleanly without throwing
+  const restrictedPage = {
+    async evaluate() {
+      throw new Error('Cannot access chrome:// URL');
+    },
+    async cdp() {
+      throw new Error('should not be called');
+    },
+  };
+  const restrictedRes = await enablePageFocusEmulation(restrictedPage);
+  assert.equal(restrictedRes.enabled, false);
+  assert.equal(restrictedRes.reason, 'probe_failed');
+
+  // 4. CDP error -> degrades gracefully
+  const cdpFailPage = {
+    async evaluate() {
+      return { visibilityState: 'visible', hasFocus: false };
+    },
+    async cdp() {
+      throw new Error('CDP unsupported');
+    },
+  };
+  const failRes = await enablePageFocusEmulation(cdpFailPage);
+  assert.equal(failRes.enabled, false);
+  assert.equal(failRes.reason, 'cdp_error');
+  assert.equal(await disablePageFocusEmulation(cdpFailPage), false);
+});
+
+test('fingerprint_guard: runRuntimeFingerprintProbe eliminates WINDOW_UNFOCUSED via CDP focus emulation on visible tabs', async () => {
+  let emulated = false;
+  const cdpCalls = [];
+  const mockPage = {
+    async evaluate(fn) {
+      const src = String(fn);
+      // Full fingerprint probe
+      if (src.includes('cdpConsoleLeak')) {
+        return {
+          url: 'https://creator.douyin.com/creator-micro/content/upload',
+          webdriver: false,
+          cdpConsoleLeak: false,
+          automationGlobals: [],
+          userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0 Safari/537.36',
+          headlessUa: false,
+          uaBrandMismatch: false,
+          hasChromeObject: true,
+          pluginsLength: 5,
+          visibilityState: 'visible',
+          hasFocus: emulated,
+          outerWidth: 1440,
+          outerHeight: 900,
+          innerWidth: 1424,
+          innerHeight: 820,
+          noTaskbar: false,
+          platform: 'Win32',
+          languages: ['zh-CN', 'zh', 'en'],
+          timezone: 'Asia/Shanghai',
+          hardwareConcurrency: 16,
+          webglRenderer: 'ANGLE (NVIDIA GeForce RTX 5070 Ti Direct3D11 vs_5_0 ps_5_0)',
+          scrollbarWidth: 15,
+        };
+      }
+      if (src.includes('visibilityState')) return { visibilityState: 'visible', hasFocus: emulated };
+      return emulated;
+    },
+    async cdp(method, params) {
+      cdpCalls.push([method, params]);
+      if (method === 'Emulation.setFocusEmulationEnabled') emulated = Boolean(params?.enabled);
+    },
+  };
+
+  const probe = await runRuntimeFingerprintProbe(mockPage, { platform: 'douyin', profileId: 'Profile 7' });
+  assert.equal(probe.status, 'clean');
+  assert.equal(probe.findings.length, 0);
+  assert.equal(probe.signals.hasFocus, true);
+  assert.equal(probe.signals.focusEmulated, true);
+  assert.deepEqual(cdpCalls, [['Emulation.setFocusEmulationEnabled', { enabled: true }]]);
+  assert.equal(await disablePageFocusEmulation(mockPage), true);
+});
+
+test('ego_dom: toChannelsShortTitle enforces WeChat Channels allowed symbol whitelist and 16-char cap', () => {
+  // Exact regression from Issue #3
+  assert.equal(toChannelsShortTitle('小鱼干失踪案｜妈妈抓现行秒破防'), '小鱼干失踪案 妈妈抓现行秒破防');
+  // Allowed whitelist symbols preserved: 《》 "" '' “” ‘’ : ： + ? ？ % ℃
+  assert.equal(toChannelsShortTitle('《猫》:"测"+100%？37℃'), '《猫》:"测"+100%？37℃');
+  assert.equal(toChannelsShortTitle('“真”的‘行’吗?5＋5％'), '“真”的‘行’吗?5+5%');
+  // Disallowed symbols replaced with single collapsed spaces
+  assert.equal(toChannelsShortTitle('【爆】太震惊了！实测—拆解|绝了'), '爆 太震惊了 实测 拆解 绝了');
+  // 16-char cap trims trailing colon/whitespace cleanly
+  assert.equal(toChannelsShortTitle('一二三四五六七八九十一二三四五：后面超长了'), '一二三四五六七八九十一二三四五');
+  assert.equal(Array.from(toChannelsShortTitle('小鱼干失踪案｜妈妈抓现行秒破防，太好笑了！')).length <= 16, true);
 });
 
 test('ego_dom: readImageDimensions detects PNG vertical and horizontal orientation without external deps', () => {
