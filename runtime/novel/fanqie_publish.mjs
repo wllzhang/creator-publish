@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-/** Fanqie: --profile-id --title --body|--body-file --cover [--category] [--result-file] [--submit] [--check] */
+/** Fanqie: --profile-id --title --body|--body-file [--cover] [--category] [--trial] [--mode draft|submit] [--submit] [--result-file] [--check] */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, need } from '../lib/cli_args.mjs';
 import { runEgoMjs, tmpJoin } from '../lib/ego_util.mjs';
+import { enforceSubmitResultExitCode, resolvePublishMode } from '../lib/submit_verify.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MJS = path.join(HERE, 'fanqie_ego.mjs');
@@ -42,25 +43,47 @@ try {
   console.error(e.message);
   process.exit(2);
 }
+let modeCfg;
+try {
+  modeCfg = resolvePublishMode(args);
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
+}
+const trialRaw = args.trial !== undefined ? Number(args.trial) : 75;
+if (!Number.isFinite(trialRaw) || trialRaw < 1 || trialRaw > 100) {
+  console.error('invalid --trial (expected number 1..100):', args.trial);
+  process.exit(2);
+}
 const category = args.category || '都市日常';
 const resultPath = args['result-file']
   ? path.resolve(args['result-file'])
   : tmpJoin('creator-publish-fanqie-result.json');
-const plan = { title, body, category, cover: cover ? cover.replace(/\\/g, '/') : null, result_file: resultPath };
+const plan = {
+  title,
+  body,
+  category,
+  cover: cover ? cover.replace(/\\/g, '/') : null,
+  trial: trialRaw,
+  mode: modeCfg.mode,
+  submit: modeCfg.submit,
+  result_file: resultPath,
+};
 console.log(JSON.stringify({ ...plan, body: plan.body.slice(0, 60) + '…' }, null, 2));
 if (args.check) process.exit(0);
 
 const runPath = tmpJoin(`creator-publish-fanqie-run-${process.pid}-${Date.now()}.json`);
 const cfg = {
-  space_name: `fanqie-pub-${process.pid}-${ new Date().toISOString().replace(/[:.]/g, '-') }`,
+  space_name: `fanqie-pub-${process.pid}-${new Date().toISOString().replace(/[:.]/g, '-')}`,
   profileId,
   title: plan.title,
   body: plan.body,
   category: plan.category,
   cover: plan.cover,
-  trial: Number(args.trial || 75),
+  trial: plan.trial,
   ai: !args['no-ai'],
-  submit: !!args.submit,
+  mode: modeCfg.mode,
+  submit: modeCfg.submit,
   result_file: resultPath,
 };
 fs.mkdirSync(path.dirname(resultPath), { recursive: true });
@@ -78,4 +101,12 @@ try {
   try { fs.unlinkSync(runPath); } catch { /* ok */ }
 }
 if (fs.existsSync(resultPath)) console.log(fs.readFileSync(resultPath, 'utf8'));
-process.exit(code);
+const checked = enforceSubmitResultExitCode({
+  exitCode: code,
+  resultPath,
+  submitRequested: cfg.submit,
+});
+if (checked.forcedFailure) {
+  console.error(`[fanqie_short] submit verification guard rejected exit 0 (${checked.reason})`);
+}
+process.exit(checked.exitCode);

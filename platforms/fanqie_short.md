@@ -31,4 +31,13 @@ node runtime/run.mjs --platform fanqie_short \
   --category 都市日常
 ```
 
-Add `--submit` to confirm publish; omit to stop before confirm (`draft`).
+Add `--submit` (or `--mode submit`) to confirm publish; omit (or pass `--mode draft`) to stop before confirm (`ready_for_review`).
+
+## Post-submit verification
+
+In submit mode, after clicking final confirmation, the adapter polls for Arco/Byte error or daily-limit Toasts and verifies that the page either leaves `/publish-short/` (e.g., to `short-manage`) or shows an explicit publish-success receipt:
+
+- `submitted` (`submitted: true`, exit `0`): confirmed redirect or explicit publish-success receipt with zero error/rate-limit feedback.
+- `rate_limited` (`submitted: false`, exit `1`): platform daily-limit / frequency-limit Toast or modal detected (exact text written to `error` & `warnings`).
+- `failed` (`submitted: false`, exit `1`): confirm click failed, login expired, or platform error/rejection Toast detected.
+- `submit_unconfirmed` (`submitted: false`, exit `1`): verification window elapsed with page still on `/publish-short/` (or `/short-draft`) and no explicit publish-success receipt.

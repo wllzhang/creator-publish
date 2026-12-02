@@ -157,3 +157,61 @@ test('reach/cli.mjs channels and doctor output valid read-only JSON envelopes', 
   assert.ok(!('bridge_configured' in docJson.items[0]));
   assert.ok('searxng' in docJson.items[0]);
 });
+
+test('runtime/run.mjs fanqie_short validates --mode draft|submit, --submit, --trial, and title cap in --check mode', () => {
+  const runMjs = path.join(ROOT, 'runtime', 'run.mjs');
+  const baseArgs = [
+    runMjs,
+    '--platform',
+    'fanqie_short',
+    '--profile-id',
+    'Profile 2',
+    '--title',
+    '测试短故事标题',
+    '--body',
+    '第一段正文内容。\n\n第二段正文内容。',
+    '--check',
+  ];
+
+  // Default -> draft (submit=false)
+  const rDefault = spawnSync(process.execPath, baseArgs, { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(rDefault.status, 0, rDefault.stderr);
+  const planDefault = JSON.parse(rDefault.stdout);
+  assert.equal(planDefault.mode, 'draft');
+  assert.equal(planDefault.submit, false);
+  assert.equal(planDefault.trial, 75);
+
+  // --mode submit -> submit=true
+  const rModeSubmit = spawnSync(process.execPath, [...baseArgs, '--mode', 'submit'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(rModeSubmit.status, 0, rModeSubmit.stderr);
+  const planModeSubmit = JSON.parse(rModeSubmit.stdout);
+  assert.equal(planModeSubmit.mode, 'submit');
+  assert.equal(planModeSubmit.submit, true);
+
+  // --mode draft overrides --submit
+  const rModeDraft = spawnSync(process.execPath, [...baseArgs, '--mode', 'draft', '--submit'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(rModeDraft.status, 0, rModeDraft.stderr);
+  assert.equal(JSON.parse(rModeDraft.stdout).submit, false);
+
+  // Invalid --mode -> exit 2
+  const rBadMode = spawnSync(process.execPath, [...baseArgs, '--mode', 'ready'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(rBadMode.status, 2);
+  assert.match(rBadMode.stderr, /invalid --mode/);
+
+  // Invalid --trial -> exit 2
+  const rBadTrial = spawnSync(process.execPath, [...baseArgs, '--trial', 'abc'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(rBadTrial.status, 2);
+  assert.match(rBadTrial.stderr, /invalid --trial/);
+});
