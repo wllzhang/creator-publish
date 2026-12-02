@@ -12,6 +12,7 @@ import {
   classifyFanqieFeedback,
   evaluateFanqieSubmitSnapshot,
   finalizeFanqieSubmitTimeout,
+  pollPostSubmitVerification,
   resolveNovelSubmitExitCode,
   resolvePublishMode,
   enforceSubmitResultExitCode,
@@ -253,5 +254,90 @@ test('resolveNovelSubmitExitCode, resolvePublishMode, and enforceSubmitResultExi
     assert.equal(draftOk.forcedFailure, false);
   } finally {
     try { fs.unlinkSync(tmpFile); } catch {}
+  }
+});
+
+test('pollPostSubmitVerification captures ephemeral Toast, tolerates navigating frame, and fails closed on timeout', async () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950?enter_from=NEWCHAPTER_1';
+
+  // 1. Ephemeral daily-limit Toast appears on 2nd poll frame -> immediate rate_limited
+  {
+    let clock = 0;
+    const frames = [
+      { url: editorUrl, toasts: [], errorToasts: [], modals: [], confirmModalVisible: true, bodyText: '' },
+      {
+        url: editorUrl,
+        toasts: ['今日短故事发布次数已达上限'],
+        errorToasts: ['今日短故事发布次数已达上限'],
+        modals: [],
+        confirmModalVisible: false,
+        bodyText: '',
+      },
+    ];
+    let idx = 0;
+    const outcome = await pollPostSubmitVerification({
+      probe: async () => frames[Math.min(idx++, frames.length - 1)],
+      evaluate: (snap) => evaluateFanqieSubmitSnapshot({ ...snap, confirmClicked: true, phase: 'post_confirm' }),
+      finalize: (ctx) => finalizeFanqieSubmitTimeout({ ...ctx, confirmClicked: true }),
+      timeoutMs: 10000,
+      intervalMs: 350,
+      initialDelayMs: 150,
+      sleepFn: async (ms) => { clock += ms; },
+      nowFn: () => clock,
+    });
+    assert.equal(outcome.status, 'rate_limited');
+    assert.equal(outcome.submitted, false);
+    assert.equal(outcome.error, '今日短故事发布次数已达上限');
+    assert.deepEqual(outcome.toasts, ['今日短故事发布次数已达上限']);
+  }
+
+  // 2. Transient navigation frame followed by short-manage redirect -> submitted=true
+  {
+    let clock = 0;
+    const frames = [
+      { url: editorUrl, toasts: [], errorToasts: [], modals: [], confirmModalVisible: false, bodyText: '', navigating: true },
+      { url: 'https://fanqienovel.com/main/writer/short-manage', toasts: [], errorToasts: [], modals: [], confirmModalVisible: false, bodyText: '作品管理 审核中', navigating: false },
+    ];
+    let idx = 0;
+    const outcome = await pollPostSubmitVerification({
+      probe: async () => frames[Math.min(idx++, frames.length - 1)],
+      evaluate: (snap) => evaluateFanqieSubmitSnapshot({ ...snap, confirmClicked: true, phase: 'post_confirm' }),
+      finalize: (ctx) => finalizeFanqieSubmitTimeout({ ...ctx, confirmClicked: true }),
+      timeoutMs: 10000,
+      intervalMs: 350,
+      initialDelayMs: 150,
+      navigatingDelayMs: 450,
+      sleepFn: async (ms) => { clock += ms; },
+      nowFn: () => clock,
+    });
+    assert.equal(outcome.status, 'submitted');
+    assert.equal(outcome.submitted, true);
+    assert.equal(outcome.reason, 'redirected_to_manage');
+  }
+
+  // 3. Silent stay on draft editor until timeout -> submit_unconfirmed & submitted=false
+  {
+    let clock = 0;
+    const outcome = await pollPostSubmitVerification({
+      probe: async () => ({
+        url: editorUrl,
+        toasts: [],
+        errorToasts: [],
+        modals: [],
+        confirmModalVisible: false,
+        bodyText: '存草稿 下一步',
+        navigating: false,
+      }),
+      evaluate: (snap) => evaluateFanqieSubmitSnapshot({ ...snap, confirmClicked: true, phase: 'post_confirm' }),
+      finalize: (ctx) => finalizeFanqieSubmitTimeout({ ...ctx, confirmClicked: true }),
+      timeoutMs: 2000,
+      intervalMs: 500,
+      initialDelayMs: 100,
+      sleepFn: async (ms) => { clock += ms; },
+      nowFn: () => clock,
+    });
+    assert.equal(outcome.status, 'submit_unconfirmed');
+    assert.equal(outcome.submitted, false);
+    assert.match(outcome.error, /publish-short\/7714642053920997950/);
   }
 });

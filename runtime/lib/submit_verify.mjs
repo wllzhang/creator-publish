@@ -353,6 +353,99 @@ export function finalizeFanqieSubmitTimeout({
 }
 
 /**
+ * Shared async post-submit polling engine.
+ * Calls `probe()` frequently right after final submit click so ephemeral 2~3s Toasts
+ * are captured before they auto-dismiss, tolerates transient `navigating: true` frames,
+ * and falls back to `finalize()` on timeout.
+ */
+export async function pollPostSubmitVerification({
+  probe,
+  evaluate,
+  finalize,
+  timeoutMs = 20000,
+  intervalMs = 350,
+  initialDelayMs = 150,
+  navigatingDelayMs = 450,
+  seed = {},
+  sleepFn = (ms) => new Promise((r) => setTimeout(r, ms)),
+  nowFn = () => Date.now(),
+} = {}) {
+  const toastsAcc = [...(seed.toasts || [])];
+  const errorToastsAcc = [...(seed.errorToasts || [])];
+  const modalsAcc = [...(seed.modals || [])];
+  let lastSnapshot = seed.lastSnapshot || {
+    url: '',
+    toasts: [],
+    errorToasts: [],
+    modals: [],
+    confirmModalVisible: false,
+    bodyText: '',
+  };
+
+  const deadline = nowFn() + timeoutMs;
+  if (initialDelayMs > 0) await sleepFn(initialDelayMs);
+
+  while (nowFn() < deadline) {
+    const snap = await probe();
+    lastSnapshot = snap || lastSnapshot;
+    if (Array.isArray(snap?.toasts) && snap.toasts.length) toastsAcc.push(...snap.toasts);
+    if (Array.isArray(snap?.errorToasts) && snap.errorToasts.length) errorToastsAcc.push(...snap.errorToasts);
+    if (Array.isArray(snap?.modals) && snap.modals.length) modalsAcc.push(...snap.modals);
+
+    if (snap?.navigating) {
+      await sleepFn(navigatingDelayMs);
+      continue;
+    }
+
+    const verdict = evaluate(lastSnapshot);
+    if (verdict.state === 'submitted') {
+      return {
+        status: 'submitted',
+        submitted: true,
+        reason: verdict.reason,
+        message: verdict.message,
+        error: null,
+        url: lastSnapshot.url || '',
+        toasts: normalizeFeedbackTexts(toastsAcc),
+        errorToasts: normalizeFeedbackTexts(errorToastsAcc),
+        modals: normalizeFeedbackTexts(modalsAcc),
+      };
+    }
+
+    if (verdict.state === 'rate_limited' || verdict.state === 'failed') {
+      return {
+        status: verdict.state,
+        submitted: false,
+        reason: verdict.reason,
+        message: verdict.message,
+        error: verdict.message,
+        url: lastSnapshot.url || '',
+        toasts: normalizeFeedbackTexts(toastsAcc),
+        errorToasts: normalizeFeedbackTexts(errorToastsAcc),
+        modals: normalizeFeedbackTexts(modalsAcc),
+      };
+    }
+
+    await sleepFn(intervalMs);
+  }
+
+  const finalVerdict = finalize({
+    lastSnapshot,
+    collectedToasts: toastsAcc,
+    collectedErrorToasts: errorToastsAcc,
+    collectedModals: modalsAcc,
+    timeoutMs,
+  });
+  return {
+    ...finalVerdict,
+    url: lastSnapshot.url || '',
+    toasts: normalizeFeedbackTexts(finalVerdict.toasts || toastsAcc),
+    errorToasts: normalizeFeedbackTexts(finalVerdict.errorToasts || errorToastsAcc),
+    modals: normalizeFeedbackTexts(modalsAcc),
+  };
+}
+
+/**
  * Resolve process exit code for Fanqie / novel Ego runners (fail-closed when submit is requested).
  */
 export function resolveNovelSubmitExitCode({ status, submitted = false, submitRequested = false } = {}) {

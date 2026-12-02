@@ -1,12 +1,22 @@
 // 用 Ego Lite 将一篇番茄短故事填入番茄作家后台。
 // 默认在最终「确认发布」之前停下，页面留给用户检查；只有配置里 submit=true 才点确认。
 
+import {
+  normalizeFeedbackTexts,
+  evaluateFanqieSubmitSnapshot,
+  finalizeFanqieSubmitTimeout,
+  pollPostSubmitVerification,
+  resolveNovelSubmitExitCode,
+} from "../lib/submit_verify.mjs";
+
 const fs = await import("node:fs/promises");
 const pathMod = await import("node:path");
 const osMod = await import("node:os");
 const CONFIG_PATH = process.env.CREATOR_PUBLISH_RUN || pathMod.join(osMod.tmpdir(), "creator-publish-fanqie-run.json");
 const cfg = JSON.parse(await fs.readFile(CONFIG_PATH, "utf8"));
 const RESULT_PATH = cfg.result_file || process.env.CREATOR_PUBLISH_RESULT || pathMod.join(osMod.tmpdir(), "creator-publish-fanqie-result.json");
+const SUBMIT_REQUESTED = cfg.submit === true;
+const SUBMIT_VERIFY_TIMEOUT_MS = Math.max(5000, Number(cfg.submit_verify_timeout_ms) || 20000);
 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -57,6 +67,177 @@ async function done(status, keep) {
   await save();
   finished = true;
   await task.finish({ keep: keep || [] });
+}
+
+async function captureFailureScreenshot(label = "creator-publish-fanqie-submit-state.png") {
+  try {
+    const shotPath = pathMod.join(osMod.tmpdir(), label);
+    await page.screenshot({ path: shotPath });
+    result.screenshot = shotPath;
+  } catch (e) {
+    warn("状态截图保存失败（不影响判定）: " + String(e && e.message || e).slice(0, 100));
+  }
+}
+
+async function probeFanqiePageState() {
+  try {
+    return await page.evaluate(() => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+
+      const toastSelector = [
+        ".arco-message",
+        ".byte-message",
+        ".arco-notification",
+        ".byte-notification",
+        '[role="alert"]',
+        '[class*="message-notice"]',
+        '[class*="toast"]',
+      ].join(", ");
+      const errorClassRe = /error|warning|warn|danger|fail/i;
+
+      const toasts = [];
+      const errorToasts = [];
+      const seenToasts = new Set();
+      for (const el of document.querySelectorAll(toastSelector)) {
+        if (!isVisible(el)) continue;
+        const inner =
+          el.querySelector(
+            ".arco-message-content, .byte-message-content, .arco-notification-content, .byte-notification-content",
+          ) || el;
+        const txt = (inner.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 300 || seenToasts.has(txt)) continue;
+        seenToasts.add(txt);
+        toasts.push(txt);
+        const cls = `${el.className || ""} ${el.parentElement?.className || ""}`;
+        const hasErrIcon = Boolean(
+          el.querySelector(
+            '[class*="icon-error"], [class*="icon-exclamation"], [class*="icon-warning"], [class*="error"], [class*="warning"]',
+          ),
+        );
+        if (errorClassRe.test(cls) || hasErrIcon) {
+          errorToasts.push(txt);
+        }
+      }
+
+      const modals = [];
+      let confirmModalVisible = false;
+      for (const m of document.querySelectorAll('.arco-modal, .byte-modal, [role="dialog"]')) {
+        if (!isVisible(m)) continue;
+        const txt = (m.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt) continue;
+        modals.push(txt.slice(0, 400));
+        if (txt.includes("提交确认")) confirmModalVisible = true;
+      }
+
+      const bodyText = (document.body?.innerText || "").slice(0, 4000);
+      return {
+        url: location.href,
+        toasts,
+        errorToasts,
+        modals,
+        confirmModalVisible,
+        bodyText,
+        navigating: false,
+      };
+    });
+  } catch (err) {
+    const msg = String(err && err.message || err);
+    if (/Execution context was destroyed|Cannot find context|navigation|detached/i.test(msg)) {
+      let fallbackUrl = "";
+      try {
+        fallbackUrl = await page.url();
+      } catch {
+        /* ignore */
+      }
+      return {
+        url: fallbackUrl,
+        toasts: [],
+        errorToasts: [],
+        modals: [],
+        confirmModalVisible: false,
+        bodyText: "",
+        navigating: true,
+      };
+    }
+    throw err;
+  }
+}
+
+async function verifyFinalSubmission({ confirmClicked, collectedToasts, collectedErrorToasts, collectedModals }) {
+  if (!confirmClicked) {
+    const msg = "未能找到或点击「提交确认」弹窗中的可用「确定」按钮";
+    result.submitted = false;
+    result.error = msg;
+    result.toasts = normalizeFeedbackTexts(collectedToasts);
+    warn(msg);
+    await captureFailureScreenshot();
+    await done("failed", []);
+    return;
+  }
+
+  // 立即高频轮询，避免错过 2~3 秒即消失的 Arco/Byte 限流或报错 Toast
+  const outcome = await pollPostSubmitVerification({
+    probe: () => probeFanqiePageState(),
+    evaluate: (snap) =>
+      evaluateFanqieSubmitSnapshot({
+        ...snap,
+        confirmClicked: true,
+        phase: "post_confirm",
+      }),
+    finalize: (ctx) =>
+      finalizeFanqieSubmitTimeout({
+        ...ctx,
+        confirmClicked: true,
+      }),
+    timeoutMs: SUBMIT_VERIFY_TIMEOUT_MS,
+    intervalMs: 350,
+    initialDelayMs: 150,
+    navigatingDelayMs: 450,
+    seed: {
+      toasts: collectedToasts,
+      errorToasts: collectedErrorToasts,
+      modals: collectedModals,
+      lastSnapshot: {
+        url: result.draft_url || "",
+        toasts: [],
+        errorToasts: [],
+        modals: [],
+        confirmModalVisible: false,
+        bodyText: "",
+      },
+    },
+  });
+
+  result.toasts = outcome.toasts;
+  result.after_submit = {
+    url: outcome.url,
+    reason: outcome.reason,
+    message: outcome.message || outcome.error || "",
+    toasts: outcome.toasts,
+    errorToasts: outcome.errorToasts,
+    modals: outcome.modals,
+  };
+
+  if (outcome.submitted) {
+    result.submitted = true;
+    step(`番茄短篇提交成功（已校验跳转/回执: ${outcome.reason}）: ${outcome.message || outcome.url}`);
+    await done("submitted", []);
+    return;
+  }
+
+  result.submitted = false;
+  result.error = outcome.error || "番茄短篇提交未确认";
+  warn(`提交未通过核验（${outcome.status}）: ${result.error}`);
+  await captureFailureScreenshot();
+  await done(outcome.status, []);
 }
 
 try {
@@ -420,6 +601,11 @@ try {
   });
   step("已点击「存草稿」");
   await humanPause("long", "存草稿等待");
+  try {
+    result.draft_url = await page.url();
+  } catch {
+    /* keep initial draft_url */
+  }
 
   // 11. 点击「下一步」——提交前多停一会儿，像人最后核对
   await humanPause("review", "点下一步前最后核对");
@@ -427,7 +613,7 @@ try {
   await page.evaluate(() => {
     const b = document.querySelector('button[data-apm-action="core_chain_short_story_next_confirm"]') ||
               [...document.querySelectorAll("button")].find(e => e.innerText && e.innerText.trim() === "下一步");
-    if (b) {
+    if (b && !b.disabled) {
       const opts = { bubbles: true, cancelable: true, view: window };
       b.dispatchEvent(new MouseEvent('mousedown', opts));
       b.dispatchEvent(new MouseEvent('mouseup', opts));
@@ -435,60 +621,108 @@ try {
     }
   });
   step("已点击「下一步」");
-  await humanPause("long", "下一步后等待检测");
+  // 短暂等待后立即进入 Step 12 轮询，避免错过 2~3 秒即消失的报错/限流 Toast
+  await sleep(500);
 
   // 12. 处理内容检测及提示弹窗
   const deadline = Date.now() + 60000;
   let waitingCount = 0;
-  while (Date.now() < deadline) {
-    const loopStatus = await page.evaluate((shouldSubmit) => {
-      const isVisible = (el) => el && el.offsetParent !== null && window.getComputedStyle(el).display !== 'none';
-      const bodyText = document.body.innerText.replace(/番茄审核工作时间[^\n]*/g, "");
-      const onEditor = location.href.includes("publish-short");
+  const collectedToasts = [];
+  const collectedErrorToasts = [];
+  const collectedModals = [];
+  let lastPreSnap = null;
 
-      if (bodyText.includes("发布成功") || location.href.includes("short-manage") || (!onEditor && (bodyText.includes("已发布") || bodyText.includes("审核中")))) {
-        return "success_submitted";
-      }
+  while (Date.now() < deadline) {
+    const preSnap = await probeFanqiePageState();
+    lastPreSnap = preSnap;
+    if (preSnap.toasts.length) collectedToasts.push(...preSnap.toasts);
+    if (preSnap.errorToasts.length) collectedErrorToasts.push(...preSnap.errorToasts);
+    if (preSnap.modals.length) collectedModals.push(...preSnap.modals);
+
+    if (preSnap.navigating) {
+      await sleep(500);
+      continue;
+    }
+
+    const preVerdict = evaluateFanqieSubmitSnapshot({
+      ...preSnap,
+      phase: "pre_confirm",
+    });
+
+    if (preVerdict.state === "rate_limited" || preVerdict.state === "failed") {
+      result.submitted = false;
+      result.error = preVerdict.message;
+      result.toasts = normalizeFeedbackTexts(collectedToasts);
+      result.after_submit = {
+        url: preSnap.url,
+        reason: preVerdict.reason,
+        message: preVerdict.message,
+        toasts: result.toasts,
+        errorToasts: normalizeFeedbackTexts(collectedErrorToasts),
+        modals: normalizeFeedbackTexts(collectedModals),
+      };
+      warn(`提交流程被平台拦截（${preVerdict.state}）: ${preVerdict.message}`);
+      await captureFailureScreenshot();
+      await done(preVerdict.state, []);
+      break;
+    }
+
+    if (preVerdict.state === "submitted") {
+      result.submitted = true;
+      result.toasts = normalizeFeedbackTexts(collectedToasts);
+      result.after_submit = {
+        url: preSnap.url,
+        reason: preVerdict.reason,
+        message: preVerdict.message,
+        toasts: result.toasts,
+      };
+      step(`番茄短篇提交成功（已校验跳转/回执: ${preVerdict.reason}）: ${preVerdict.message}`);
+      await done("submitted", []);
+      break;
+    }
+
+    const loopStatus = await page.evaluate((shouldSubmit) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0;
+      };
+      const clickOnce = (el) => {
+        const opts = { bubbles: true, cancelable: true, view: window };
+        el.dispatchEvent(new MouseEvent("mousedown", opts));
+        el.dispatchEvent(new MouseEvent("mouseup", opts));
+        el.dispatchEvent(new MouseEvent("click", opts));
+      };
 
       const modals = [...document.querySelectorAll('.arco-modal, .byte-modal, [role="dialog"]')].filter(isVisible);
       for (const m of modals) {
-        if (m.innerText.includes("提交确认")) {
+        if (m.innerText && m.innerText.includes("提交确认")) {
           // 先回报“确认弹窗已出现”，由外层做人味停顿后再点确定
           return shouldSubmit ? "confirm_ready_submit" : "confirm_ready_stop";
         }
-        const agree = [...m.querySelectorAll("button")].find(b => b.innerText && b.innerText.includes("我已阅读并同意"));
+        const agree = [...m.querySelectorAll("button")].find(
+          (b) => !b.disabled && b.innerText && b.innerText.includes("我已阅读并同意"),
+        );
         if (agree) {
-          const opts = { bubbles: true, cancelable: true, view: window };
-          agree.dispatchEvent(new MouseEvent('mousedown', opts));
-          agree.dispatchEvent(new MouseEvent('mouseup', opts));
-          agree.dispatchEvent(new MouseEvent('click', opts));
-          agree.click();
+          clickOnce(agree);
           return "clicked_我已阅读并同意";
         }
-        const genericBtns = [...m.querySelectorAll("button")];
+        const genericBtns = [...m.querySelectorAll("button")].filter((b) => !b.disabled);
         for (const name of ["仅基础检测", "继续发布", "提交", "确定"]) {
-          const t = genericBtns.find(b => b.innerText && b.innerText.trim() === name);
+          const t = genericBtns.find((b) => b.innerText && b.innerText.trim() === name);
           if (t) {
-            const opts = { bubbles: true, cancelable: true, view: window };
-            t.dispatchEvent(new MouseEvent('mousedown', opts));
-            t.dispatchEvent(new MouseEvent('mouseup', opts));
-            t.dispatchEvent(new MouseEvent('click', opts));
-            t.click();
+            clickOnce(t);
             return "clicked_" + name;
           }
         }
       }
 
       return "waiting";
-    }, cfg.submit !== false);
+    }, SUBMIT_REQUESTED);
 
     step("弹窗推进状态: " + loopStatus);
-    if (loopStatus === "success_submitted") {
-      result.submitted = true;
-      step("番茄短篇提交成功");
-      await done("submitted", []);
-      break;
-    }
     if (loopStatus === "confirm_ready_stop") {
       step("已到达提交确认弹窗，停在最终确认前");
       await done("ready_for_review", ["p1"]);
@@ -498,27 +732,39 @@ try {
       step("已到达提交确认弹窗，拟人核对后再点确定");
       await humanPause("review", "提交确认前最后核对");
       await beforeClick("提交确认·确定");
-      await page.evaluate(() => {
-        const isVisible = (el) => el && el.offsetParent !== null && window.getComputedStyle(el).display !== 'none';
+      const confirmClick = await page.evaluate(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const style = window.getComputedStyle(el);
+          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+          const rect = el.getBoundingClientRect();
+          return rect.width > 0 && rect.height > 0;
+        };
         const modals = [...document.querySelectorAll('.arco-modal, .byte-modal, [role="dialog"]')].filter(isVisible);
         for (const m of modals) {
           if (!(m.innerText && m.innerText.includes("提交确认"))) continue;
-          const ok = [...m.querySelectorAll("button")].find(b => b.innerText && b.innerText.includes("确定"));
+          const ok = [...m.querySelectorAll("button")].find(
+            (b) => !b.disabled && b.innerText && b.innerText.includes("确定"),
+          );
           if (ok) {
             const opts = { bubbles: true, cancelable: true, view: window };
-            ok.dispatchEvent(new MouseEvent('mousedown', opts));
-            ok.dispatchEvent(new MouseEvent('mouseup', opts));
-            ok.dispatchEvent(new MouseEvent('click', opts));
-            ok.click();
-            return true;
+            ok.dispatchEvent(new MouseEvent("mousedown", opts));
+            ok.dispatchEvent(new MouseEvent("mouseup", opts));
+            ok.dispatchEvent(new MouseEvent("click", opts));
+            return { clicked: true, label: ok.innerText.trim() };
           }
         }
-        return false;
+        return { clicked: false, label: "" };
       });
-      await humanPause("long", "最终确认提交后等待回跳");
-      result.submitted = true;
-      step("番茄短篇提交成功，已确认提交");
-      await done("submitted", []);
+      if (confirmClick.clicked) {
+        step(`已点击「提交确认」·「${confirmClick.label || "确定"}」，开始校验跳转与平台提示`);
+      }
+      await verifyFinalSubmission({
+        confirmClicked: confirmClick.clicked,
+        collectedToasts,
+        collectedErrorToasts,
+        collectedModals,
+      });
       break;
     }
     if (loopStatus === "clicked_我已阅读并同意") {
@@ -527,32 +773,37 @@ try {
       await page.evaluate(() => {
         const b = document.querySelector('button[data-apm-action="core_chain_short_story_next_confirm"]') ||
                   [...document.querySelectorAll("button")].find(e => e.innerText && e.innerText.trim() === "下一步");
-        if (b) {
+        if (b && !b.disabled) {
           const opts = { bubbles: true, cancelable: true, view: window };
           b.dispatchEvent(new MouseEvent('mousedown', opts));
           b.dispatchEvent(new MouseEvent('mouseup', opts));
           b.dispatchEvent(new MouseEvent('click', opts));
-          b.click();
         }
       });
-      await humanPause("mid", "协议后下一步");
+      await sleep(500);
     } else if (loopStatus === "waiting") {
       waitingCount++;
       if (waitingCount % 3 === 0) {
         // 若长时间等待，重试点击「下一步」推动流程
         await beforeClick("等待超时重试下一步");
         await page.evaluate(() => {
+          const isVisible = (el) => {
+            if (!el) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 && rect.height > 0;
+          };
           const modals = [...document.querySelectorAll('.arco-modal, .byte-modal, [role="dialog"]')];
-          const hasModal = modals.some(el => el && el.offsetParent !== null && window.getComputedStyle(el).display !== 'none');
+          const hasModal = modals.some(isVisible);
           if (!hasModal) {
             const b = document.querySelector('button[data-apm-action="core_chain_short_story_next_confirm"]') ||
                       [...document.querySelectorAll("button")].find(e => e.innerText && e.innerText.trim() === "下一步");
-            if (b) {
+            if (b && !b.disabled) {
               const opts = { bubbles: true, cancelable: true, view: window };
               b.dispatchEvent(new MouseEvent('mousedown', opts));
               b.dispatchEvent(new MouseEvent('mouseup', opts));
               b.dispatchEvent(new MouseEvent('click', opts));
-              b.click();
             }
           }
         });
@@ -566,7 +817,9 @@ try {
 
   // 13. 回读与截图保存（仅当未结束时执行）
   if (!finished) {
+    let endSnap = lastPreSnap;
     try {
+      endSnap = await probeFanqiePageState();
       result.readback = await page.evaluate(() => ({
         title: document.querySelector('input[placeholder*="短故事"], textarea[placeholder*="短故事"]')?.value || "",
         body_len: (document.querySelector('div[contenteditable="true"]')?.innerText || "").length,
@@ -580,6 +833,32 @@ try {
 
     if (result.submitted) {
       await done("submitted", []);
+    } else if (SUBMIT_REQUESTED) {
+      const timeoutVerdict = finalizeFanqieSubmitTimeout({
+        lastSnapshot: endSnap || { url: result.readback?.url || result.draft_url || "" },
+        collectedToasts,
+        collectedErrorToasts,
+        collectedModals,
+        confirmClicked: true,
+        timeoutMs: 60000,
+      });
+      result.submitted = timeoutVerdict.submitted;
+      result.toasts = timeoutVerdict.toasts;
+      result.after_submit = {
+        url: endSnap?.url || result.readback?.url || result.draft_url || "",
+        reason: timeoutVerdict.reason,
+        toasts: timeoutVerdict.toasts,
+        errorToasts: timeoutVerdict.errorToasts,
+        modals: normalizeFeedbackTexts(collectedModals),
+      };
+      if (timeoutVerdict.submitted) {
+        step(`番茄短篇提交成功（超时边界核验通过: ${timeoutVerdict.reason}）`);
+        await done("submitted", []);
+      } else {
+        result.error = timeoutVerdict.error;
+        warn(timeoutVerdict.error);
+        await done(timeoutVerdict.status, []);
+      }
     } else {
       await done("ready_for_review", ["p1"]);
     }
@@ -599,4 +878,9 @@ try {
   }
 }
 await save();
-process.exit(result.status === "failed" ? 1 : 0);
+const exitCode = resolveNovelSubmitExitCode({
+  status: result.status,
+  submitted: result.submitted,
+  submitRequested: SUBMIT_REQUESTED,
+});
+process.exit(exitCode);
