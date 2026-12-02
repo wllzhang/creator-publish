@@ -16,6 +16,11 @@ import {
   resolveNovelSubmitExitCode,
   resolvePublishMode,
   enforceSubmitResultExitCode,
+  isXimalayaLoginUrl,
+  isXimalayaUploadUrl,
+  isXimalayaSuccessUrl,
+  evaluateXimalayaSubmitSnapshot,
+  finalizeXimalayaSubmitTimeout,
 } from '../runtime/lib/submit_verify.mjs';
 
 test('fanqie URL classifiers distinguish editor/draft-box, manage page, and login redirects', () => {
@@ -444,4 +449,76 @@ test('review regressions: editor prose/notices, long agreement modals, fading co
     assert.equal(outcome.status, 'submit_unconfirmed');
     assert.equal(outcome.url, editorUrl);
   }
+});
+
+test('ximalaya post-submit verification fails closed on unclicked/error/rate-limit/upload-stay and confirms redirect or receipt', () => {
+  const uploadUrl = 'https://www.ximalaya.com/reform-upload/page/webCenter/upload?albumId=12345';
+  const albumUrl = 'https://www.ximalaya.com/reform-upload/page/webCenter/album?albumId=12345';
+  const loginUrl = 'https://passport.ximalaya.com/login';
+
+  assert.equal(isXimalayaUploadUrl(uploadUrl), true);
+  assert.equal(isXimalayaSuccessUrl(uploadUrl), false);
+  assert.equal(isXimalayaSuccessUrl(albumUrl), true);
+  assert.equal(isXimalayaSuccessUrl('https://www.ximalaya.com/reform-upload/page/webCenter/album?tab=draft'), false);
+  assert.equal(isXimalayaLoginUrl(loginUrl), true);
+
+  // Unclicked confirm button -> failed
+  const unclicked = evaluateXimalayaSubmitSnapshot({ url: uploadUrl, submitClicked: false });
+  assert.equal(unclicked.state, 'failed');
+  assert.equal(unclicked.reason, 'confirm_button_not_clicked');
+
+  // Validation error toast (e.g. IP checkbox unchecked) -> failed
+  const ipErr = evaluateXimalayaSubmitSnapshot({
+    url: uploadUrl,
+    toasts: ['请先勾选知识产权承诺'],
+    errorToasts: ['请先勾选知识产权承诺'],
+    submitClicked: true,
+  });
+  assert.equal(ipErr.state, 'failed');
+  assert.equal(ipErr.message, '请先勾选知识产权承诺');
+
+  // Rate limit toast -> rate_limited
+  const rateLimited = evaluateXimalayaSubmitSnapshot({
+    url: uploadUrl,
+    toasts: ['今日发布数量已达上限，请明日再试'],
+    errorToasts: ['今日发布数量已达上限，请明日再试'],
+    submitClicked: true,
+  });
+  assert.equal(rateLimited.state, 'rate_limited');
+
+  // Benign upload/subtitle toasts + editor body mentioning 发布成功 while still on uploadUrl MUST NOT confirm submitted
+  const stayedOnUpload = evaluateXimalayaSubmitSnapshot({
+    url: uploadUrl,
+    toasts: ['上传成功', '字幕格式合格'],
+    bodyText: '声音标题 简介内容提到发布成功 确认发布',
+    editorVisible: true,
+    submitClicked: true,
+  });
+  assert.equal(stayedOnUpload.state, 'pending');
+
+  const timeoutVerdict = finalizeXimalayaSubmitTimeout({
+    lastSnapshot: { url: uploadUrl, toasts: ['上传成功'], bodyText: '', editorVisible: true },
+    collectedToasts: ['上传成功'],
+    submitClicked: true,
+    timeoutMs: 20000,
+  });
+  assert.equal(timeoutVerdict.status, 'submit_unconfirmed');
+  assert.equal(timeoutVerdict.submitted, false);
+  assert.match(timeoutVerdict.error, /上传编辑页/);
+
+  // Explicit publish success toast -> submitted
+  const toastOk = evaluateXimalayaSubmitSnapshot({
+    url: uploadUrl,
+    toasts: ['声音发布成功'],
+    submitClicked: true,
+  });
+  assert.equal(toastOk.state, 'submitted');
+
+  // Redirect to album/manage page -> submitted
+  const redirectOk = evaluateXimalayaSubmitSnapshot({
+    url: albumUrl,
+    submitClicked: true,
+  });
+  assert.equal(redirectOk.state, 'submitted');
+  assert.equal(redirectOk.reason, 'redirected_from_upload');
 });

@@ -590,3 +590,274 @@ export function enforceSubmitResultExitCode({
   }
   return { exitCode: 0, result, forcedFailure: false, reason: null };
 }
+
+// ---------------------------------------------------------------------------
+// Ximalaya Audio post-submit verification helpers
+// ---------------------------------------------------------------------------
+
+const BENIGN_XIMALAYA_TOAST_RE =
+  /^(?:音频?上传成功|上传成功|封面上传成功|字幕格式合格|字幕.{0,6}成功|草稿已(?:自动)?保存|保存草稿成功|已保存草稿|操作成功)[！!。.,，\s]*$/;
+
+const XIMALAYA_ERROR_FEEDBACK_RE =
+  /(?:发布|提交|审核|校验|上传|请求|保存|操作)失败|未通过(?:审核|检测)?|审核不通过|违规|敏感词|侵权|抄袭|重复|不可(?:发布|提交)|无法(?:发布|提交)|禁止(?:发布|提交)|无(?:发布|操作)?权限|暂无权限|账号(?:异常|受限|封禁)|实名认证|系统(?:繁忙|异常|错误)|服务(?:繁忙|异常|错误)|网络(?:异常|错误)|参数错误|请先(?:填写|选择|上传|勾选|完成|同意)|请勾选|请填写|请选择|不能为空|必填|知识产权承诺/i;
+
+const XIMALAYA_STRONG_SUCCESS_RE =
+  /(?:声音|音频|单集|作品)?(?:发布成功|提交审核成功|投稿成功)|已提交审核|作品已提交(?:审核)?/;
+
+const XIMALAYA_SUBMIT_OK_TOAST_RE = /(?:^|[^\u4e00-\u9fa5A-Za-z0-9])提交成功(?:[！!。.,，]|$)/;
+const XIMALAYA_NON_PUBLISH_SUCCESS_CONTEXT_RE = /草稿|保存|上传|封面|字幕|反馈|举报/;
+
+export function isXimalayaLoginUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    return /^passport\.ximalaya\.com$/i.test(u.hostname) || /\/login(?:\/|$)/i.test(u.pathname);
+  } catch {
+    return /passport\.ximalaya\.com|\/login(?:\/|\?|$)/i.test(s);
+  }
+}
+
+export function isXimalayaUploadUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)ximalaya\.com$/i.test(u.hostname)) return false;
+    return /\/reform-upload\/page\/webCenter\/upload(?:\/|$)|\/upload(?:\/|$)|\/draft(?:\/|$)/i.test(u.pathname);
+  } catch {
+    return /webCenter\/upload|\/upload(?:\/|\?|$)|\/draft(?:\/|\?|$)/i.test(s);
+  }
+}
+
+export function isXimalayaSuccessUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s || isXimalayaLoginUrl(s) || isXimalayaUploadUrl(s)) return false;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)ximalaya\.com$/i.test(u.hostname)) return false;
+    for (const key of ['tab', 'status', 'type']) {
+      const val = u.searchParams.get(key);
+      if (val && /^draft/i.test(val.trim())) return false;
+    }
+    return /\/(?:webCenter\/(?:album|sound|track|manage|success)|studio|my\/album|sound|track|manage|success)/i.test(
+      u.pathname,
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isXimalayaSuccessText(text, { allowGenericSubmitOk = false } = {}) {
+  const s = String(text || '').trim();
+  if (!s || BENIGN_XIMALAYA_TOAST_RE.test(s)) return false;
+  if (XIMALAYA_STRONG_SUCCESS_RE.test(s)) return true;
+  if (
+    allowGenericSubmitOk &&
+    XIMALAYA_SUBMIT_OK_TOAST_RE.test(s) &&
+    !XIMALAYA_NON_PUBLISH_SUCCESS_CONTEXT_RE.test(s)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function classifyXimalayaFeedback({
+  toasts = [],
+  errorToasts = [],
+  modals = [],
+  bodyText = '',
+  url = '',
+  editorVisible = null,
+} = {}) {
+  const normToasts = normalizeFeedbackTexts(toasts);
+  const normErrorToasts = normalizeFeedbackTexts(errorToasts);
+  const normModals = normalizeFeedbackTexts(modals);
+  const cleanBody = String(bodyText || '').replace(/\s+/g, ' ').trim();
+
+  const nonBenignToasts = normToasts.filter((t) => !BENIGN_XIMALAYA_TOAST_RE.test(t));
+  const nonBenignErrorToasts = normErrorToasts.filter((t) => !BENIGN_XIMALAYA_TOAST_RE.test(t));
+
+  for (const t of [...nonBenignErrorToasts, ...nonBenignToasts]) {
+    if (RATE_LIMIT_RE.test(t)) {
+      return { kind: 'rate_limited', message: t, source: 'toast' };
+    }
+  }
+  for (const m of normModals) {
+    if (RATE_LIMIT_RE.test(m)) {
+      return { kind: 'rate_limited', message: m.slice(0, 240), source: 'modal' };
+    }
+  }
+
+  for (const t of nonBenignErrorToasts) {
+    if (!isXimalayaSuccessText(t, { allowGenericSubmitOk: true })) {
+      return { kind: 'error', message: t, source: 'error_toast' };
+    }
+  }
+  for (const t of nonBenignToasts) {
+    if (XIMALAYA_ERROR_FEEDBACK_RE.test(t) && !isXimalayaSuccessText(t, { allowGenericSubmitOk: true })) {
+      return { kind: 'error', message: t, source: 'toast' };
+    }
+  }
+  for (const m of normModals) {
+    if (XIMALAYA_ERROR_FEEDBACK_RE.test(m) && !isXimalayaSuccessText(m, { allowGenericSubmitOk: true })) {
+      return { kind: 'error', message: m.slice(0, 240), source: 'modal' };
+    }
+  }
+
+  for (const t of nonBenignToasts) {
+    if (isXimalayaSuccessText(t, { allowGenericSubmitOk: true })) {
+      return { kind: 'success_receipt', message: t, source: 'toast' };
+    }
+  }
+  for (const m of normModals) {
+    if (isXimalayaSuccessText(m, { allowGenericSubmitOk: true })) {
+      return { kind: 'success_receipt', message: m.slice(0, 240), source: 'modal' };
+    }
+  }
+
+  const allowBodySuccess = !isXimalayaUploadUrl(url) || editorVisible === false;
+  if (allowBodySuccess && isXimalayaSuccessText(cleanBody, { allowGenericSubmitOk: false })) {
+    const match = cleanBody.match(XIMALAYA_STRONG_SUCCESS_RE);
+    return { kind: 'success_receipt', message: match ? match[0] : '发布成功', source: 'body' };
+  }
+
+  return { kind: 'none', message: '', source: null };
+}
+
+export function evaluateXimalayaSubmitSnapshot(snapshot = {}) {
+  const {
+    url = '',
+    toasts = [],
+    errorToasts = [],
+    modals = [],
+    bodyText = '',
+    editorVisible = null,
+    submitClicked = true,
+  } = snapshot;
+
+  if (submitClicked === false) {
+    return {
+      state: 'failed',
+      reason: 'confirm_button_not_clicked',
+      message: '未能找到或点击喜马拉雅「确认发布」按钮',
+      feedback: { kind: 'none', message: '', source: null },
+    };
+  }
+
+  if (isXimalayaLoginUrl(url)) {
+    return {
+      state: 'failed',
+      reason: 'session_expired_login_redirect',
+      message: `提交过程中跳转至登录页（会话已失效）: ${url}`,
+      feedback: { kind: 'none', message: '', source: null },
+    };
+  }
+
+  const feedback = classifyXimalayaFeedback({ toasts, errorToasts, modals, bodyText, url, editorVisible });
+  if (feedback.kind === 'rate_limited') {
+    return {
+      state: 'rate_limited',
+      reason: 'platform_rate_limited',
+      message: feedback.message,
+      feedback,
+    };
+  }
+  if (feedback.kind === 'error') {
+    return {
+      state: 'failed',
+      reason: 'platform_error_feedback',
+      message: feedback.message,
+      feedback,
+    };
+  }
+
+  if (isXimalayaSuccessUrl(url)) {
+    return {
+      state: 'submitted',
+      reason: 'redirected_from_upload',
+      message: `已离开上传页并跳转至管理/结果页: ${url}`,
+      feedback,
+    };
+  }
+
+  if (feedback.kind === 'success_receipt') {
+    return {
+      state: 'submitted',
+      reason: 'explicit_success_receipt',
+      message: feedback.message,
+      feedback,
+    };
+  }
+
+  return {
+    state: 'pending',
+    reason: isXimalayaUploadUrl(url) ? 'still_on_upload_page' : 'awaiting_confirmation',
+    message: '',
+    feedback,
+  };
+}
+
+export function finalizeXimalayaSubmitTimeout({
+  lastSnapshot = {},
+  collectedToasts = [],
+  collectedErrorToasts = [],
+  collectedModals = [],
+  submitClicked = true,
+  timeoutMs = 20000,
+} = {}) {
+  const mergedToasts = normalizeFeedbackTexts([...collectedToasts, ...(lastSnapshot.toasts || [])]);
+  const mergedErrorToasts = normalizeFeedbackTexts([
+    ...collectedErrorToasts,
+    ...(lastSnapshot.errorToasts || []),
+  ]);
+  const mergedModals = normalizeFeedbackTexts([...collectedModals, ...(lastSnapshot.modals || [])]);
+
+  const finalCheck = evaluateXimalayaSubmitSnapshot({
+    ...lastSnapshot,
+    toasts: mergedToasts,
+    errorToasts: mergedErrorToasts,
+    modals: mergedModals,
+    submitClicked,
+  });
+
+  if (finalCheck.state === 'submitted') {
+    return {
+      status: 'submitted',
+      submitted: true,
+      reason: finalCheck.reason,
+      error: null,
+      toasts: mergedToasts,
+      errorToasts: mergedErrorToasts,
+    };
+  }
+
+  if (finalCheck.state === 'rate_limited' || finalCheck.state === 'failed') {
+    return {
+      status: finalCheck.state,
+      submitted: false,
+      reason: finalCheck.reason,
+      error: finalCheck.message,
+      toasts: mergedToasts,
+      errorToasts: mergedErrorToasts,
+    };
+  }
+
+  const url = String(lastSnapshot.url || '');
+  const onUpload = isXimalayaUploadUrl(url);
+  const toastHint = mergedToasts.length ? `；捕获提示: ${mergedToasts.join(' | ')}` : '';
+  const locHint = onUpload
+    ? `页面仍停留在上传编辑页 (${url})`
+    : url
+      ? `当前页面 (${url}) 未出现发布成功回执`
+      : '页面状态未知且未出现发布成功回执';
+
+  return {
+    status: 'submit_unconfirmed',
+    submitted: false,
+    reason: onUpload ? 'timeout_still_on_upload_page' : 'timeout_without_confirmation',
+    error: `点击「确认发布」后等待 ${Math.round(timeoutMs / 1000)}s 未检测到成功跳转或发布成功回执，${locHint}${toastHint}`,
+    toasts: mergedToasts,
+    errorToasts: mergedErrorToasts,
+  };
+}
