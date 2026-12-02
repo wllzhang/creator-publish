@@ -4,7 +4,7 @@ import { assertPublicHttpUrl } from '../lib/security.mjs';
 
 export default {
   name: 'web',
-  description: '通用网页正文提取与公开搜索（Oracle SearXNG / DuckDuckGo / 直连 / Jina Reader / 本地 Ego 渲染兜底）',
+  description: '通用网页正文提取与公开搜索（SearXNG / DuckDuckGo / 直连 / Jina Reader / 本地 Ego 渲染兜底）',
   tier: 'hybrid',
   readOnly: true,
   liveTest: { action: 'read', params: { url: 'https://example.com' } },
@@ -39,7 +39,7 @@ export default {
       ],
     },
     search: {
-      description: '网页搜索（Oracle SearXNG 零限流优先，降级 DuckDuckGo / 本地 Ego 浏览器）',
+      description: '网页搜索（可选 SearXNG 优先，降级 DuckDuckGo / 本地 Ego 浏览器）',
       paramOrder: ['query'],
       isSearch: true,
       params: {

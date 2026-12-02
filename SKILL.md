@@ -2,7 +2,7 @@
 name: creator-publish
 description: >-
   Unified multi-platform creator research and publishing skill. Part A (reach/cli.mjs):
-  strictly read-only research across Web (Oracle SearXNG + DuckDuckGo + direct/Jina),
+  strictly read-only research across Web (optional SearXNG + DuckDuckGo + direct/Jina),
   GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, and
   Xueqiu using public-first backends or local Ego Lite sessions. Part B (runtime/run.mjs):
   draft-first multi-platform publishing with explicit profileId + platform + field values
@@ -16,8 +16,8 @@ One unified skill with two strictly separated pipelines:
 - **Part B (`node runtime/run.mjs ...`)**: Draft-first multi-platform publishing. No content directories; every input is a parameter value or an absolute file path.
 
 No cross-machine bridge is used. Nodes run natively:
-- **Desktop with local Ego Lite (`zwl-pc-1`)**: Supports both public-first and authenticated Ego channels for research and publishing.
-- **Headless Linux nodes (`oracle`, `muse`)**: Run public research channels (including Oracle SearXNG) and API-based `wechat_mp` directly. For Ego-only research or browser publishing, delegate to `zwl-pc-1` via T3 Code (`delegate_task`).
+- **Desktop with local Ego Lite**: Supports both public-first and authenticated Ego channels for research and publishing.
+- **Headless Linux nodes**: Run public research channels (including optional self-hosted SearXNG) and API-based `wechat_mp` directly. For Ego-only research or browser publishing, delegate to a desktop node with local Ego Lite (e.g., via T3 Code `delegate_task`).
 
 ---
 
@@ -46,10 +46,10 @@ node reach/cli.mjs check [channel]
 
 ### Routing & Search Backends
 
-1. **Oracle SearXNG (`web search`)**: Uses `http://100.126.182.29:40032/search?format=json` by default (overridable via `SEARXNG_URL` env or `config set searxng_url ...`; set `SEARXNG_URL=off` to disable) for zero-rate-limit public search, falling back to DuckDuckGo HTML and local Ego.
+1. **Optional SearXNG (`web search`)**: Set `SEARXNG_URL` env (e.g. `http://127.0.0.1:8080/search?format=json`) or run `node reach/cli.mjs config set searxng_url <url>` to prioritize a self-hosted SearXNG instance (`SEARXNG_URL=off` disables it), falling back to DuckDuckGo HTML and local Ego.
 2. **Public-first channels**: `web`, `github`, `v2ex`, `youtube`, `bilibili` (`hot`/`read`/`search`), `wechat` (direct article), and `reddit` try zero-browser public endpoints first and work directly on both desktop and headless Linux nodes.
 3. **Local Ego authenticated channels**: `xiaohongshu`, `x`, `zhihu`, `douyin`, `xueqiu`, `bilibili` (`subtitle`/`comments`), and JS-rendered `web`/`wechat` run inside an isolated, short-lived Agent `TaskSpace` under local `ego-browser` and close cleanly in `finally` without touching user tabs.
-4. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a clear hint to delegate to `zwl-pc-1` via T3 Code. Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
+4. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a hint to delegate to a desktop node with local Ego Lite (optionally set `EGO_DELEGATE_NODE`). Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
 5. **Profile precedence**: `--profile-id` > `channel_profiles[channel]` > `default_profile` (in `~/.ego-reach/config.json`) > Ego default.
 
 ### Research Safety Rules
@@ -103,7 +103,7 @@ Fields per platform: [`platforms/`](platforms/). Summary:
 ### Publishing Flow
 
 1. Collect `platform` + explicit fields/files (+ `profileId` when Ego)
-2. Run `node runtime/run.mjs --platform <id> ...` (on headless nodes, only `wechat_mp` runs locally; delegate browser platforms to `zwl-pc-1` via T3 Code)
+2. Run `node runtime/run.mjs --platform <id> ...` (on headless nodes, only `wechat_mp` runs locally; delegate browser platforms to a desktop node with local Ego Lite)
 3. Report structured result (platform / mode / status / paths)
 
 ---
@@ -124,5 +124,5 @@ Fields per platform: [`platforms/`](platforms/). Summary:
 - **Fingerprint proactive reporting**: Every publish run emits `CREATOR_PUBLISH_REPORT=<json>`. Callers/Agents MUST proactively surface all `fingerprintAudit.findings` and `behavioralFallbacks` to the user — never swallow fingerprint warnings silently.
 - **Profile integrity**: Every Ego `taskSpace` must use the explicitly passed `profileId`, CloakBrowser-grade humanized interactions (`human_ego.mjs`), zero DOM upload-id mutation, and `handOff()` on login/CAPTCHA.
 - **Absolute paths**: Media uploads and proof screenshots accept absolute paths only.
-- **WeChat MP egress**: Pass `--ssh-key` (or `WECHAT_MP_SSH_KEY`) when using Tencent whitelist SSH egress from Linux/Muse (auto-uses `~/.ssh/id_ed25519_muse` if present).
+- **WeChat MP egress**: Pass `--ssh-key` (or set `WECHAT_MP_SSH_KEY` / configure `~/.ssh/config`) when using an allowlisted SSH egress host; set `SSH_HTTP_PROXY` if SSH must tunnel through an HTTP CONNECT proxy.
 - **Zero secrets in tree**: Never commit tokens, cookies, or `.env` files into the skill tree.

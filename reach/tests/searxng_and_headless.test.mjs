@@ -70,11 +70,16 @@ function startMockSearxngServer() {
   });
 }
 
-test('resolveSearxngUrl honors env override, config fallback, normalization, and off switch', () => {
+test('resolveSearxngUrl is opt-in by default and honors env override, config fallback, normalization, and off switch', async () => {
   const saved = process.env.SEARXNG_URL;
   try {
     delete process.env.SEARXNG_URL;
-    assert.equal(resolveSearxngUrl(), DEFAULT_SEARXNG_URL);
+    assert.equal(DEFAULT_SEARXNG_URL, null);
+    assert.equal(resolveSearxngUrl(), null);
+    const unconfiguredHealth = await checkSearxngHealth();
+    assert.equal(unconfiguredHealth.configured, false);
+    assert.equal(unconfiguredHealth.reachable, false);
+
     assert.equal(resolveSearxngUrl(null, 'http://127.0.0.1:40032'), 'http://127.0.0.1:40032/search?format=json');
 
     process.env.SEARXNG_URL = 'http://10.1.2.3:8080/search';
@@ -128,9 +133,11 @@ test('web.search uses SearXNG backend when SEARXNG_URL is reachable', async () =
   }
 });
 
-test('headless node returns NEED_LOCAL_EGO with zwl-pc-1 T3 delegation hint on ego-only channels', async () => {
+test('headless node returns NEED_LOCAL_EGO with generic delegation hint and optional EGO_DELEGATE_NODE on ego-only channels', async () => {
   const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'reach-headless-'));
+  const savedNode = process.env.EGO_DELEGATE_NODE;
   try {
+    delete process.env.EGO_DELEGATE_NODE;
     const channelsMap = await loadChannels();
     for (const [channel, action, params] of [
       ['xiaohongshu', 'search', { query: 'agent' }],
@@ -146,10 +153,21 @@ test('headless node returns NEED_LOCAL_EGO with zwl-pc-1 T3 delegation hint on e
       );
       assert.equal(env.ok, false, `${channel}.${action} should fail on headless node`);
       assert.equal(env.error.code, 'NEED_LOCAL_EGO');
-      assert.match(env.error.hint, /zwl-pc-1/);
+      assert.match(env.error.hint, /本地 Ego Lite/);
       assert.match(env.error.hint, /T3 Code|delegate_task/);
+      assert.equal(env.error.details.recommended_node, undefined);
     }
+
+    process.env.EGO_DELEGATE_NODE = 'my-desktop';
+    const withNode = await dispatch(
+      { channel: 'x', action: 'profile', params: { username: 'openai' } },
+      { channelsMap, homeDir, findEgoExe: () => null },
+    );
+    assert.equal(withNode.ok, false);
+    assert.equal(withNode.error.details.recommended_node, 'my-desktop');
   } finally {
+    if (savedNode === undefined) delete process.env.EGO_DELEGATE_NODE;
+    else process.env.EGO_DELEGATE_NODE = savedNode;
     fs.rmSync(homeDir, { recursive: true, force: true });
   }
 });

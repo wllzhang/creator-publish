@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 /**
- * Stdio HTTP CONNECT tunnel for OpenSSH ProxyCommand over Muse `hatch-egress-proxy:3130`.
+ * Stdio HTTP CONNECT tunnel for OpenSSH ProxyCommand over an HTTP proxy.
+ * Configure via SSH_HTTP_PROXY, TAILSCALE_HTTP_PROXY, or PRIVATE_HTTP_PROXY.
  * Usage: node tailscale_ssh_proxy.mjs <host> <port>
  */
 import net from 'node:net';
@@ -13,17 +14,11 @@ if (!host || !port) {
 }
 
 function findProxy() {
-  const override = String(process.env.MUSE_TAILSCALE_PROXY || '').trim();
-  if (override) return new URL(override);
-  for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+  for (const k of ['SSH_HTTP_PROXY', 'TAILSCALE_HTTP_PROXY', 'PRIVATE_HTTP_PROXY']) {
     const raw = String(process.env[k] || '').trim();
     if (!raw) continue;
     try {
-      const u = new URL(raw);
-      if (u.hostname === 'hatch-egress-proxy') {
-        u.port = '3130';
-        return u;
-      }
+      return new URL(raw);
     } catch {
       /* ignore */
     }
@@ -43,7 +38,7 @@ if (!proxy) {
   });
 } else {
   const pHost = proxy.hostname;
-  const pPort = Number(proxy.port) || 3130;
+  const pPort = Number(proxy.port) || 8080;
   const sock = net.connect(pPort, pHost, () => {
     const hdrs = [
       `CONNECT ${host}:${port} HTTP/1.1`,

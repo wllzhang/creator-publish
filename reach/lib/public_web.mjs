@@ -5,7 +5,7 @@ import { assertPublicHttpUrl, isPrivateOrLocalHost } from './security.mjs';
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-export const DEFAULT_SEARXNG_URL = 'http://100.126.182.29:40032/search?format=json';
+export const DEFAULT_SEARXNG_URL = null;
 
 export function resolveSearxngUrl(override = null, configUrl = null) {
   const firstNonEmpty = (...vals) => {
@@ -14,11 +14,11 @@ export function resolveSearxngUrl(override = null, configUrl = null) {
         return String(v).trim();
       }
     }
-    return DEFAULT_SEARXNG_URL;
+    return null;
   };
   const raw = firstNonEmpty(override, process.env.SEARXNG_URL, configUrl, DEFAULT_SEARXNG_URL);
 
-  if (/^(off|none|false|0|disabled)$/i.test(raw)) return null;
+  if (!raw || /^(off|none|false|0|disabled)$/i.test(raw)) return null;
 
   let parsed;
   try {
@@ -38,27 +38,14 @@ export function resolveSearxngUrl(override = null, configUrl = null) {
   return parsed.href;
 }
 
-function resolveTailscaleProxyUrl() {
-  const override = String(process.env.MUSE_TAILSCALE_PROXY || '').trim();
-  if (override) {
+function resolvePrivateHttpProxyUrl() {
+  for (const k of ['PRIVATE_HTTP_PROXY', 'TAILSCALE_HTTP_PROXY']) {
+    const override = String(process.env[k] || '').trim();
+    if (!override) continue;
     try {
       return new URL(override);
     } catch {
       return null;
-    }
-  }
-  if (process.platform === 'win32') return null;
-  for (const k of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy']) {
-    const raw = String(process.env[k] || '').trim();
-    if (!raw) continue;
-    try {
-      const u = new URL(raw);
-      if (u.hostname === 'hatch-egress-proxy') {
-        u.port = '3130';
-        return u;
-      }
-    } catch {
-      /* ignore */
     }
   }
   return null;
@@ -81,7 +68,7 @@ function httpGetViaProxy(targetUrl, proxyUrl, { timeoutMs = 15_000, headers = {}
     const req = http.request(
       {
         hostname: proxyUrl.hostname,
-        port: Number(proxyUrl.port) || 3130,
+        port: Number(proxyUrl.port) || 8080,
         method: 'GET',
         path: targetUrl.href,
         headers: reqHeaders,
@@ -114,7 +101,7 @@ function httpGetViaProxy(targetUrl, proxyUrl, { timeoutMs = 15_000, headers = {}
 
 async function fetchSearxngEndpoint(urlStr, { timeoutMs = 15_000, headers = {} } = {}) {
   const target = new URL(urlStr);
-  const proxy = resolveTailscaleProxyUrl();
+  const proxy = resolvePrivateHttpProxyUrl();
   if (proxy && target.protocol === 'http:' && isPrivateOrLocalHost(target.hostname)) {
     return httpGetViaProxy(target, proxy, { timeoutMs, headers });
   }
@@ -304,7 +291,7 @@ export async function checkSearxngHealth({ searxngUrl = null, configUrl = null, 
     return { configured: false, url: null, reachable: false, error: err.message };
   }
   if (!resolved) {
-    return { configured: false, url: null, reachable: false, error: 'disabled' };
+    return { configured: false, url: null, reachable: false, error: 'not_configured' };
   }
   try {
     const u = new URL(resolved);
@@ -332,7 +319,7 @@ export async function searchSearxng(
 ) {
   const resolved = resolveSearxngUrl(searxngUrl, configUrl);
   if (!resolved) {
-    throw new ReachError('NEED_SETUP', 'SearXNG 已禁用 (SEARXNG_URL=off)');
+    throw new ReachError('NEED_SETUP', 'SearXNG 未配置或已禁用（可通过 SEARXNG_URL 或 config set searxng_url 配置）');
   }
   const q = siteFilter ? `site:${siteFilter} ${query}` : String(query || '').trim();
   if (!q) throw new ReachError('BAD_INPUT', '搜索关键词不能为空');

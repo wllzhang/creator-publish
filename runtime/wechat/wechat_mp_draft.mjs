@@ -95,21 +95,15 @@ function mustOk(r, label) {
   return r;
 }
 
-function needsMuseTailscaleProxy() {
-  if (process.platform === 'win32') return false;
-  if (String(process.env.MUSE_TAILSCALE_PROXY || '').trim()) return true;
-  for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
-    const raw = String(process.env[k] || '').trim();
-    if (!raw) continue;
-    try {
-      if (new URL(raw).hostname === 'hatch-egress-proxy') return true;
-    } catch { /* ignore */ }
+function needsSshHttpProxy() {
+  for (const k of ['SSH_HTTP_PROXY', 'TAILSCALE_HTTP_PROXY', 'PRIVATE_HTTP_PROXY']) {
+    if (String(process.env[k] || '').trim()) return true;
   }
   return false;
 }
 
 function proxyCmdOpts() {
-  if (!needsMuseTailscaleProxy() || !fs.existsSync(TAILSCALE_SSH_PROXY)) return [];
+  if (!needsSshHttpProxy() || !fs.existsSync(TAILSCALE_SSH_PROXY)) return [];
   const kh = path.join(os.homedir(), '.ssh', 'known_hosts');
   return [
     '-o', `ProxyCommand=${process.execPath} ${TAILSCALE_SSH_PROXY} %h %p`,
@@ -137,10 +131,6 @@ function resolveSshKey(cliKey, fileEnv) {
   ).trim();
   if (raw) {
     return raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : path.resolve(raw);
-  }
-  if (process.platform !== 'win32') {
-    const museKey = path.join(os.homedir(), '.ssh', 'id_ed25519_muse');
-    if (fs.existsSync(museKey)) return museKey;
   }
   return '';
 }

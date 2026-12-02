@@ -201,12 +201,13 @@ export async function dispatch(
         if (!localExe) {
           const hasExplicitFallback =
             allowFallback && !noFallback && candidates.slice(i + 1).some((b) => b.mode === 'public_fallback');
+          const delegateNode = String(process.env.EGO_DELEGATE_NODE || '').trim() || null;
           const needLocalErr = new ReachError(
             'NEED_LOCAL_EGO',
             `当前节点无本地 Ego Lite，渠道 ${channel}.${action} 需要本地 Ego 登录会话。`,
             {
               details: {
-                recommended_node: 'zwl-pc-1',
+                ...(delegateNode ? { recommended_node: delegateNode } : {}),
                 delegation: 'T3 Code delegate_task',
               },
             },

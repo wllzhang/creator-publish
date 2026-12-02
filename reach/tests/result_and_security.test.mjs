@@ -18,7 +18,8 @@ test('makeEnvelope and ReachError classify final vs recoverable errors', () => {
 
   const localEgoErr = new ReachError('NEED_LOCAL_EGO', '无本地 Ego');
   assert.equal(localEgoErr.isFinal, true);
-  assert.match(localEgoErr.hint, /zwl-pc-1/);
+  assert.match(localEgoErr.hint, /本地 Ego Lite/);
+  assert.match(localEgoErr.hint, /delegate_task/);
 
   const rec = new ReachError('TIMEOUT', '请求超时');
   assert.equal(rec.isFinal, false);

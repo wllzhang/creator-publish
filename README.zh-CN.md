@@ -5,7 +5,7 @@
 
 面向 AI Agent 的一体化多平台**只读资料检索（`reach/`）**与**草稿优先内容发布（`runtime/`）**技能。
 
-- **Part A（`node reach/cli.mjs`）**：严格只读的多平台资料检索，覆盖 12 个渠道（Web 接入 Oracle SearXNG + DuckDuckGo + 直连/Jina、GitHub、YouTube、Bilibili、V2EX、Reddit、微信文章、小红书、X、知乎、抖音、雪球）。
+- **Part A（`node reach/cli.mjs`）**：严格只读的多平台资料检索，覆盖 12 个渠道（Web 支持可选自建 SearXNG + DuckDuckGo + 直连/Jina、GitHub、YouTube、Bilibili、V2EX、Reddit、微信文章、小红书、X、知乎、抖音、雪球）。
 - **Part B（`node runtime/run.mjs`）**：草稿优先多平台创作者发布。传入 `profileId` + `platform` + 明确字段值或绝对文件路径即可；不管理内容目录、不维护账号表、不负责内容创作。
 
 ## 安装
@@ -31,8 +31,8 @@ node reach/cli.mjs read "https://github.com/octocat/Hello-World"
 node reach/cli.mjs xiaohongshu search "Agent 工作流" --limit 10 --profile-id "Profile 2"
 ```
 
-- **Oracle SearXNG**：`web search` 默认使用 `http://100.126.182.29:40032/search?format=json`（可通过 `SEARXNG_URL` 环境变量覆盖，设 `SEARXNG_URL=off` 可禁用），零限流检索并自动降级 DuckDuckGo / 本地 Ego。
-- **无头 Linux 节点（`oracle` / `muse`）**：公开渠道直接本地运行；仅支持本地 Ego 登录态的渠道返回结构化错误码 `NEED_LOCAL_EGO`，提示经 T3 Code `delegate_task` 派发至 `zwl-pc-1` 执行。
+- **可选 SearXNG**：可通过 `SEARXNG_URL` 环境变量（例如 `http://127.0.0.1:8080/search?format=json`）或 `node reach/cli.mjs config set searxng_url <url>` 启用自建 SearXNG 零限流检索（设 `SEARXNG_URL=off` 可显式禁用），未配置或不可达时自动降级 DuckDuckGo / 本地 Ego。
+- **无头 Linux 节点**：公开渠道直接本地运行；仅支持本地 Ego 登录态的渠道返回结构化错误码 `NEED_LOCAL_EGO`，提示派发至具备本地 Ego Lite 的桌面节点执行（可通过 `EGO_DELEGATE_NODE` 指定推荐节点名）。
 - 详细渠道能力矩阵见 [`reach/docs/channels.md`](reach/docs/channels.md)。
 
 ## Part B：统一发布入口（`runtime/run.mjs`）
@@ -60,7 +60,7 @@ node runtime/run.mjs --platform <id> ...
 ## 环境要求
 
 - Node.js 20+（零外部 npm 依赖；微信公众号走白名单主机时，远端也需要 `node`）
-- 本机 `ego-browser`（Ego Lite）用于浏览器类发布与登录态检索（无头 Linux 节点可直接运行公开检索与 `wechat_mp`，浏览器类任务经 T3 Code 派发至 `zwl-pc-1`）
+- 本机 `ego-browser`（Ego Lite）用于浏览器类发布与登录态检索（无头 Linux 节点可直接运行公开检索与 `wechat_mp`，浏览器类任务可派发至具备本地 Ego Lite 的桌面节点）
 - 微信公众号：`api-env` 中配置 `WECHAT_MP_APPID` / `WECHAT_MP_APPSECRET`；IP 白名单场景可选用 SSH egress（`WECHAT_MP_EGRESS` / `WECHAT_MP_EGRESS_SSH` / `--ssh-key`）
 
 ## 测试

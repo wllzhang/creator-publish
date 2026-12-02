@@ -19,7 +19,7 @@ export const DEFAULT_HINTS = {
   NOT_FOUND: '未找到目标内容，可能已被删除或链接无效。',
   NEED_LOGIN: '请在本地 Ego Lite 对应 Profile 中完成该平台登录，不要由脚本代登或导出密码/Cookie。',
   NEED_LOCAL_EGO:
-    '当前节点无本地 Ego Lite，无法执行需登录态渠道。请在 T3 Code 中使用 delegate_task 将该检索任务派发给具备本地 Ego Lite 的节点 zwl-pc-1 原生执行（公开资料请使用 web/github/v2ex/youtube/bilibili/reddit）。',
+    '当前节点无本地 Ego Lite，无法执行需登录态渠道。请将该检索任务派发给具备本地 Ego Lite 的桌面节点原生执行（如通过 T3 Code delegate_task），或改用公开渠道（web/github/v2ex/youtube/bilibili/reddit）。',
   PLATFORM_BLOCKED: '触发了平台滑块、验证码或环境安全校验。已立即熔断停止，请到浏览器中手动确认或稍后再试。',
   RATE_LIMITED: '请求频率过快或触发 429 限流，已开启 1 小时冷却保护，请稍后再试。',
   BUSY: '共享浏览器并发槽位已满，请稍后重试。',

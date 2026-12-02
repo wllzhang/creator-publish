@@ -5,7 +5,7 @@
 
 Unified multi-platform creator **research** (strictly read-only via `reach/`) and **publishing** (draft-first via `runtime/`) skill for AI agents.
 
-- **Part A (`node reach/cli.mjs`)**: Strictly read-only research across 12 channels (Web with Oracle SearXNG + DuckDuckGo + Jina, GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, Xueqiu).
+- **Part A (`node reach/cli.mjs`)**: Strictly read-only research across 12 channels (Web with optional self-hosted SearXNG + DuckDuckGo + Jina, GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, Xueqiu).
 - **Part B (`node runtime/run.mjs`)**: Draft-first multi-platform publishing. Pass `profileId` + `platform` + explicit field values or absolute file paths. No content directories, no account roster, no content authoring.
 
 ## Install
@@ -31,8 +31,8 @@ node reach/cli.mjs read "https://github.com/octocat/Hello-World"
 node reach/cli.mjs xiaohongshu search "Agent workflow" --limit 10 --profile-id "Profile 2"
 ```
 
-- **Oracle SearXNG**: `web search` defaults to `http://100.126.182.29:40032/search?format=json` (overridable via `SEARXNG_URL` env or `SEARXNG_URL=off` to disable), falling back to DuckDuckGo HTML and local Ego.
-- **Headless Linux nodes**: Public channels work natively; Ego-only channels return structured error code `NEED_LOCAL_EGO` with a hint to delegate to `zwl-pc-1` via T3 Code (`delegate_task`).
+- **Optional SearXNG**: Configure `SEARXNG_URL` (e.g. `http://127.0.0.1:8080/search?format=json`) or run `node reach/cli.mjs config set searxng_url <url>` to prioritize a self-hosted SearXNG instance for `web search` (set `SEARXNG_URL=off` to disable); otherwise falls back to DuckDuckGo HTML and local Ego.
+- **Headless Linux nodes**: Public channels work natively; Ego-only channels return structured error code `NEED_LOCAL_EGO` with a hint to delegate to a desktop node with local Ego Lite (optionally set `EGO_DELEGATE_NODE`).
 - See [`reach/docs/channels.md`](reach/docs/channels.md) for the full channel matrix.
 
 ## Part B: Unified Publishing Entry (`runtime/run.mjs`)
@@ -60,7 +60,7 @@ See [`platforms/`](platforms/) for required fields and [`runtime/README.md`](run
 ## Requirements
 
 - Node.js 20+ (zero external npm dependencies; WeChat remote egress also needs `node` on the whitelist host)
-- Local `ego-browser` (Ego Lite) for browser-based publishing and authenticated research channels (on headless Linux nodes, run public research and `wechat_mp` locally, or delegate browser tasks to `zwl-pc-1` via T3 Code)
+- Local `ego-browser` (Ego Lite) for browser-based publishing and authenticated research channels (on headless Linux nodes, run public research and `wechat_mp` locally, or delegate browser tasks to a desktop node with local Ego Lite)
 - WeChat MP: `api-env` with `WECHAT_MP_APPID` / `WECHAT_MP_APPSECRET`; optional SSH egress when IP allowlist is used (`WECHAT_MP_EGRESS` / `WECHAT_MP_EGRESS_SSH` / `--ssh-key`)
 
 ## Tests

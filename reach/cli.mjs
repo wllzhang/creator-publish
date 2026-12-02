@@ -123,13 +123,17 @@ export async function main(argv = process.argv.slice(2)) {
     const cfg = loadConfig();
     const localExe = findEgoExe();
     if (!localExe) {
+      const delegateNode = String(process.env.EGO_DELEGATE_NODE || '').trim() || null;
       printJson(
         makeEnvelope({
           ok: false,
           channel: 'system',
           action: 'profiles',
           error: new ReachError('NEED_LOCAL_EGO', '当前节点未安装本地 Ego Lite，无法列出 Ego Profiles。', {
-            details: { recommended_node: 'zwl-pc-1', delegation: 'T3 Code delegate_task' },
+            details: {
+              ...(delegateNode ? { recommended_node: delegateNode } : {}),
+              delegation: 'T3 Code delegate_task',
+            },
           }),
           meta: { execution_host: process.platform === 'win32' ? 'windows-local' : 'linux-headless' },
         }),
