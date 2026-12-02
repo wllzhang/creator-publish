@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadJob } from './lib/load_job.mjs';
 import { createHumanSession, sleep } from './lib/human_ego.mjs';
-import { disablePageFocusEmulation } from './lib/space_manager.mjs';
+import { disablePageFocusEmulation, clearDesktopViewportOverride } from './lib/space_manager.mjs';
 import {
   runRuntimeFingerprintProbe,
   scanCodebaseAntiPatterns,
@@ -215,6 +215,10 @@ try {
         cdpConsoleLeak: probeResult?.signals?.cdpConsoleLeak,
         visibilityState: probeResult?.signals?.visibilityState,
         hasFocus: probeResult?.signals?.hasFocus,
+        innerWidth: probeResult?.signals?.innerWidth,
+        innerHeight: probeResult?.signals?.innerHeight,
+        viewportRescued: probeResult?.signals?.viewportRescued,
+        viewportOverrideUsed: probeResult?.signals?.viewportOverrideUsed,
         webglRenderer: probeResult?.signals?.webglRenderer,
         timezone: probeResult?.signals?.timezone,
         languages: probeResult?.signals?.languages,
@@ -225,5 +229,6 @@ try {
   });
 } finally {
   await disablePageFocusEmulation(page);
+  await clearDesktopViewportOverride(page);
   await task.finish({ keep: job.keepOpen ? [page.label || 'p1'] : [] });
 }

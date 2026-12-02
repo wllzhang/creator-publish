@@ -14,6 +14,7 @@ import { createHumanSession } from '../lib/human_ego.mjs';
 import { openPublishTab, finalizePublishTab } from '../lib/space_manager.mjs';
 import { runRuntimeFingerprintProbe, createTelemetryReporter } from '../lib/fingerprint_guard.mjs';
 import {
+  analyzeCaptionHashtagState,
   resolveShotDir,
   safeShot,
   normalizeTopics,
@@ -21,6 +22,8 @@ import {
   cleanSuggestLabel,
   scoreCandidateMatch,
   parseScheduleTime,
+  matchesScheduleTime,
+  isDouyinPublishEditorUrl,
   suppressNativeFileDialog,
   readImageDimensions,
 } from '../lib/ego_dom.mjs';
@@ -873,10 +876,21 @@ try {
     await human.pause(400, 800, '正文后');
   }
 
-  // 3) Topics on one line (max 5)
+  // 3) Topics on one line (max 5) with explicit whitespace + `#` trigger guards to prevent hashtag gluing
+  const readCaptionText = () =>
+    page.evaluate(() => document.querySelector('.zone-container.editor-kit-container')?.innerText || '');
+
   for (let i = 0; i < topics.length; i++) {
     const t = topics[i];
     console.log(`topic #${t}`);
+
+    // Ensure any preceding text or topic ends with whitespace so the previous hashtag is committed & separated.
+    const preState = analyzeCaptionHashtagState(await readCaptionText(), t);
+    if (!preState.endsWithWhitespace) {
+      await human.pressKey('Space');
+      await human.pause(140, 260);
+    }
+
     const clickedTopicBtn = await human.clickWithScroll(
       () =>
         page.evaluate(() => {
@@ -889,8 +903,18 @@ try {
         }),
       { kind: 'button', step: 'dy_add_topic_btn' },
     );
-    if (!clickedTopicBtn.ok) await human.typeAscii('#');
-    await human.pause(320, 620, '话题输入前');
+    await human.pause(240, 480, '话题输入前');
+
+    // Verify `#添加话题` actually injected a standalone `#` trigger; otherwise type `#` explicitly.
+    const afterBtnState = analyzeCaptionHashtagState(await readCaptionText(), t);
+    if (!clickedTopicBtn.ok || !afterBtnState.endsWithHashTrigger) {
+      if (!afterBtnState.endsWithWhitespace) {
+        await human.pressKey('Space');
+        await human.pause(120, 220);
+      }
+      await human.typeAscii('#');
+      await human.pause(180, 320);
+    }
     await human.insertText(t);
 
     const matched = await pickDouyinTopicSuggestion(page, human, t);
@@ -900,22 +924,18 @@ try {
     } else {
       await human.pressKey('Escape');
       await human.pause(150, 350);
-      const alreadyPresent = await page.evaluate((kw) => {
-        const ed = document.querySelector('.zone-container.editor-kit-container');
-        const txt = (ed?.innerText || '').replace(/\u00a0/g, ' ').trimEnd();
-        return txt.endsWith(`#${kw}`) || txt.includes(`#${kw} `);
-      }, t);
-      if (!alreadyPresent) {
+      const afterEscState = analyzeCaptionHashtagState(await readCaptionText(), t);
+      if (!afterEscState.hasStandaloneTopic) {
+        if (!afterEscState.endsWithWhitespace) {
+          await human.pressKey('Space');
+          await human.pause(100, 180);
+        }
         await human.insertText(`#${t}`);
       }
     }
 
-    const endsWithSpace = await page.evaluate(() => {
-      const ed = document.querySelector('.zone-container.editor-kit-container');
-      const txt = (ed?.innerText || '').replace(/\u00a0/g, ' ');
-      return /\s$/.test(txt);
-    });
-    if (!endsWithSpace && (i < topics.length - 1 || !matched)) {
+    const postState = analyzeCaptionHashtagState(await readCaptionText(), t);
+    if (!postState.endsWithWhitespace) {
       await human.pressKey('Space');
     }
     await human.pause(420, 820, '话题间隔');
@@ -931,6 +951,23 @@ try {
       await associateDouyinHotspotAndActivity(page, human);
     } catch (e) {
       console.warn('[dy] hotspot/activity note:', String(e?.message || e).slice(0, 120));
+    }
+    const postHotspotUrl = await page.url();
+    if (!isDouyinPublishEditorUrl(postHotspotUrl)) {
+      telemetry.recordFallback({
+        code: 'UNEXPECTED_PAGE_NAVIGATION',
+        severity: 'high',
+        step: 'dy_auto_hotspot',
+        message: `autoHotspot 执行后页面意外离开视频发布编辑页（当前 URL: ${postHotspotUrl}）`,
+        recommendation: '建议重试时加上 --no-auto-hotspot，避免误点推荐卡片跳转离开编辑页',
+      });
+      telemetry.emitReport({
+        status: 'editor_navigated_away',
+        url: postHotspotUrl,
+        draftBackedUp: false,
+        resultFile: job.resultFile,
+      });
+      throw new Error(`DOUYIN_LEFT_PUBLISH_EDITOR_AFTER_HOTSPOT: ${postHotspotUrl}`);
     }
   }
 
@@ -968,17 +1005,23 @@ try {
       );
       if (radioClick.ok) {
         await human.pause(550, 950, '选择定时发布单选');
-        const openInp = await human.clickWithScroll(
-          () =>
-            page.evaluate(() => {
-              const inp = document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]');
-              if (!inp) return null;
-              const r = inp.getBoundingClientRect();
-              return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-            }),
-          { kind: 'input', step: 'dy_open_schedule_popover' },
-        );
-        if (openInp.ok) {
+        const readScheduleInput = () =>
+          page.evaluate(
+            () => (document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]')?.value || '').trim(),
+          );
+
+        const applyDouyinScheduleOnce = async () => {
+          const openInp = await human.clickWithScroll(
+            () =>
+              page.evaluate(() => {
+                const inp = document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]');
+                if (!inp) return null;
+                const r = inp.getBoundingClientRect();
+                return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+              }),
+            { kind: 'input', step: 'dy_open_schedule_popover' },
+          );
+          if (!openInp.ok) return;
           await human.pause(550, 900, '打开抖音定时选择弹窗');
           // Pick target day cell in Semi-UI calendar (skip disabled / out-of-month cells)
           await human.clickWithScroll(
@@ -1097,12 +1140,33 @@ try {
             await human.pressKey('Escape');
           }
           await human.pause(450, 750);
-        }
+        };
 
-        const actualVal = await page.evaluate(
-          () => (document.querySelector('input[placeholder="日期和时间"], input[placeholder*="日期"]')?.value || '').trim(),
-        );
-        console.log('DOUYIN_SCHEDULE_SET:', actualVal || schedule.dateTimeStr);
+        let actualVal = '';
+        let schedCheck = { matched: false, actualNormalized: null, expectedNormalized: schedule.dateTimeStr };
+        for (let schedAttempt = 1; schedAttempt <= 2; schedAttempt++) {
+          await applyDouyinScheduleOnce();
+          actualVal = await readScheduleInput();
+          schedCheck = matchesScheduleTime(actualVal, schedule);
+          if (schedCheck.matched) {
+            console.log(`DOUYIN_SCHEDULE_SET: ${actualVal} (verified=true, attempt=${schedAttempt})`);
+            break;
+          }
+          console.warn(
+            `[dy] 定时读回值不匹配 (attempt=${schedAttempt}/2): expected="${schedule.dateTimeStr}", actual="${actualVal || '<empty>'}"`,
+          );
+          if (schedAttempt < 2) await human.pause(450, 750, '重试抖音定时选择');
+        }
+        if (!schedCheck.matched) {
+          telemetry.recordFallback({
+            code: 'SCHEDULE_VERIFY_MISMATCH',
+            severity: 'high',
+            step: 'dy_schedule_verify',
+            message: `抖音定时发布读回值不匹配：期望 "${schedule.dateTimeStr}"，实际 "${actualVal || '<empty>'}"`,
+            recommendation: '请在保留打开的抖音页面中手动核对并修正定时发布时间后再点击发布',
+          });
+          console.warn(`DOUYIN_SCHEDULE_MISMATCH: expected="${schedule.dateTimeStr}" actual="${actualVal || '<empty>'}"`);
+        }
       } else {
         console.warn('[dy] 未找到「定时发布」单选框');
       }
@@ -1139,6 +1203,22 @@ try {
     await human.pause(500, 900, '回顶便于核对');
     await safeShot(page, path.join(shotDir, 'douyin_ready_open.png'), { fullPage: true });
     const finalUrl = await page.url();
+    if (!isDouyinPublishEditorUrl(finalUrl)) {
+      telemetry.recordFallback({
+        code: 'UNEXPECTED_PAGE_NAVIGATION',
+        severity: 'high',
+        step: 'dy_ready_final_url',
+        message: `抖音 ready 模式结束时未停留在视频发布编辑页（当前 URL: ${finalUrl}）`,
+        recommendation: '检查是否误触发页面跳转或被踢回作品管理页，重新在编辑页填表核对',
+      });
+      telemetry.emitReport({
+        status: 'ready_unexpected_url',
+        url: finalUrl,
+        draftBackedUp: false,
+        resultFile: job.resultFile,
+      });
+      throw new Error(`DOUYIN_READY_UNEXPECTED_URL: ${finalUrl}`);
+    }
     console.log('DOUYIN_READY_OPEN_STOP_BEFORE_PUBLISH');
     console.log('spaceId', task.spaceId);
     telemetry.emitReport({

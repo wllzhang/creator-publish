@@ -17,7 +17,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { enablePageFocusEmulation } from './space_manager.mjs';
+import {
+  enablePageFocusEmulation,
+  ensureDesktopViewport,
+  getPageViewportEmulationInfo,
+  MIN_DESKTOP_VIEWPORT_HEIGHT,
+  MIN_DESKTOP_VIEWPORT_WIDTH,
+} from './space_manager.mjs';
 
 export const REPORT_PREFIX = 'CREATOR_PUBLISH_REPORT=';
 const CN_PLATFORMS = new Set(['douyin', 'bilibili', 'weixin_channels', 'xiaohongshu', 'wechat_mp']);
@@ -120,16 +126,44 @@ export function evaluateFingerprintSignals(signals = {}, { platform = '', env = 
     });
   }
 
-  if (
-    (signals.outerWidth === 0 || signals.outerHeight === 0) ||
-    (signals.innerWidth === 800 && signals.innerHeight === 600)
-  ) {
+  const isAbnormalWindow =
+    signals.outerWidth === 0 ||
+    signals.outerHeight === 0 ||
+    (signals.innerWidth === 800 && signals.innerHeight === 600);
+  if (isAbnormalWindow) {
     push({
       code: 'ABNORMAL_WINDOW_SIZE',
       severity: 'high',
       category: 'visibility',
       message: `窗口尺寸异常（outer=${signals.outerWidth}x${signals.outerHeight}, inner=${signals.innerWidth}x${signals.innerHeight}），疑似最小化或无头默认窗口`,
       recommendation: '恢复 Ego Lite 正常桌面窗口尺寸后再执行发布',
+    });
+  } else if (
+    typeof signals.innerWidth === 'number' &&
+    typeof signals.innerHeight === 'number' &&
+    signals.innerWidth > 0 &&
+    signals.innerHeight > 0 &&
+    (signals.innerWidth < 1024 || signals.innerHeight < 640)
+  ) {
+    push({
+      code: 'NARROW_VIEWPORT',
+      severity: 'medium',
+      category: 'visibility',
+      message: `当前发布视口过窄（inner=${signals.innerWidth}x${signals.innerHeight}，低于安全桌面阈值 1024x640），息屏或窄窗易导致创作者后台按钮偏移与降级点击`,
+      recommendation: '建议保持桌面分辨率 >= 1280x760 或开启 Ego Lite 视口兜底（ensureDesktopViewport）',
+    });
+  }
+
+  if (signals.viewportOverrideUsed === true) {
+    const beforeTxt = signals.viewportBefore
+      ? `${signals.viewportBefore.innerWidth}x${signals.viewportBefore.innerHeight}`
+      : 'narrow';
+    push({
+      code: 'VIEWPORT_OVERRIDE_ACTIVE',
+      severity: 'low',
+      category: 'visibility',
+      message: `检测到息屏/窄视口（${beforeTxt}），已自动启用 CDP 桌面视口兜底（${signals.innerWidth}x${signals.innerHeight}），交付后将自动恢复`,
+      recommendation: '此为息屏场景下的受控布局保护；若屏幕常亮无需干预',
     });
   }
 
@@ -216,7 +250,7 @@ export function evaluateFingerprintSignals(signals = {}, { platform = '', env = 
  */
 export async function runRuntimeFingerprintProbe(
   page,
-  { platform = '', profileId = '', ensureFocus = true } = {},
+  { platform = '', profileId = '', ensureFocus = true, ensureViewport = true } = {},
 ) {
   const signals = await page.evaluate(() => {
     // 1. Live CDP console serialization leak trap (verifies Ego's `egoAutomated` protection)
@@ -358,6 +392,37 @@ export async function runRuntimeFingerprintProbe(
     }
   }
   signals.focusEmulated = focusEmulated;
+
+  const existingVpOverride = getPageViewportEmulationInfo(page);
+  let viewportRescued = Boolean(existingVpOverride);
+  let viewportOverrideUsed = Boolean(existingVpOverride);
+  let viewportBefore = existingVpOverride?.before || null;
+  if (
+    ensureViewport &&
+    signals.visibilityState === 'visible' &&
+    signals.outerWidth > 0 &&
+    signals.outerHeight > 0 &&
+    !(signals.innerWidth === 800 && signals.innerHeight === 600) &&
+    (signals.innerWidth < MIN_DESKTOP_VIEWPORT_WIDTH || signals.innerHeight < MIN_DESKTOP_VIEWPORT_HEIGHT)
+  ) {
+    const vpRes = await ensureDesktopViewport(page);
+    if (vpRes?.rescued) {
+      viewportRescued = true;
+      viewportBefore = vpRes.before || null;
+      if (vpRes.method === 'device_metrics_override') {
+        viewportOverrideUsed = true;
+      }
+      if (vpRes.after) {
+        signals.innerWidth = vpRes.after.innerWidth;
+        signals.innerHeight = vpRes.after.innerHeight;
+        signals.outerWidth = vpRes.after.outerWidth || signals.outerWidth;
+        signals.outerHeight = vpRes.after.outerHeight || signals.outerHeight;
+      }
+    }
+  }
+  signals.viewportRescued = viewportRescued;
+  signals.viewportOverrideUsed = viewportOverrideUsed;
+  if (viewportBefore) signals.viewportBefore = viewportBefore;
 
   const evaluated = evaluateFingerprintSignals(signals, { platform });
   return {

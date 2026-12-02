@@ -407,3 +407,98 @@ export function toChannelsShortTitle(raw, { maxChars = 16 } = {}) {
     .trim();
 }
 
+/**
+ * Strictly verify whether an input's read-back schedule string matches the expected schedule
+ * (comparing year, month, day, hour, and minute rather than falling back to the target string).
+ */
+export function matchesScheduleTime(actualRaw, expectedSchedule) {
+  const expected =
+    typeof expectedSchedule === 'string'
+      ? parseScheduleTime(expectedSchedule)
+      : expectedSchedule && typeof expectedSchedule === 'object'
+        ? expectedSchedule
+        : null;
+  if (!expected) {
+    return { matched: false, actualNormalized: null, expectedNormalized: null };
+  }
+  const pad = (n) => String(n).padStart(2, '0');
+  const expectedNormalized =
+    expected.dateTimeStr ||
+    `${expected.year}-${pad(expected.month)}-${pad(expected.day)} ${pad(expected.hour)}:${pad(expected.minute)}`;
+
+  const s = String(actualRaw || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) {
+    return { matched: false, actualNormalized: null, expectedNormalized };
+  }
+
+  let parsed = null;
+  const mIso = s.match(/(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})[日号]?\s*[T ]?\s*(\d{1,2})[:.时](\d{1,2})(?::\d{1,2})?/);
+  if (mIso) {
+    parsed = {
+      year: Number(mIso[1]),
+      month: Number(mIso[2]),
+      day: Number(mIso[3]),
+      hour: Number(mIso[4]),
+      minute: Number(mIso[5]),
+    };
+  }
+  if (!parsed) {
+    return { matched: false, actualNormalized: null, expectedNormalized };
+  }
+
+  const actualNormalized = `${parsed.year}-${pad(parsed.month)}-${pad(parsed.day)} ${pad(parsed.hour)}:${pad(parsed.minute)}`;
+  const matched =
+    parsed.year === Number(expected.year) &&
+    parsed.month === Number(expected.month) &&
+    parsed.day === Number(expected.day) &&
+    parsed.hour === Number(expected.hour) &&
+    parsed.minute === Number(expected.minute);
+  return { matched, actualNormalized, expectedNormalized };
+}
+
+/**
+ * Inspect caption editor text for safe hashtag insertion (prevents consecutive topics gluing
+ * into `#tag1tag2` when an editor button fails to insert `#` or omits a trailing separator space).
+ */
+export function analyzeCaptionHashtagState(rawText, topic = '') {
+  const text = String(rawText || '')
+    .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
+    .replace(/\u00a0/g, ' ');
+  const trimmedEnd = text.trimEnd();
+  const endsWithWhitespace = text.length === 0 || /\s$/.test(text);
+  const endsWithHashTrigger = /(?:^|\s)#\n*$/.test(text);
+  const cleanTopic = String(topic || '').replace(/^#/, '').trim();
+  let hasStandaloneTopic = false;
+  if (cleanTopic) {
+    const tokens = trimmedEnd.split(/\s+/).filter(Boolean);
+    hasStandaloneTopic = tokens.includes(`#${cleanTopic}`);
+  }
+  return {
+    endsWithWhitespace,
+    endsWithHashTrigger,
+    hasStandaloneTopic,
+  };
+}
+
+/**
+ * Verify that a Douyin creator URL is still inside the video publish/upload editor
+ * (and has NOT navigated away to `/content/manage`, `/content/draft`, or login).
+ */
+export function isDouyinPublishEditorUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    if (!/(^|\.)creator\.douyin\.com$/i.test(u.hostname)) return false;
+    const p = u.pathname.toLowerCase();
+    if (p.includes('/content/manage')) return false;
+    return (
+      p.includes('/content/post/video') ||
+      p.includes('/content/publish') ||
+      p.includes('/content/upload')
+    );
+  } catch {
+    return false;
+  }
+}
+

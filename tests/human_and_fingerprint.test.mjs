@@ -29,9 +29,20 @@ import {
   enablePageFocusEmulation,
   disablePageFocusEmulation,
   isPageFocusEmulated,
+  ensureDesktopViewport,
+  clearDesktopViewportOverride,
+  isPageViewportEmulated,
+  getPageViewportEmulationInfo,
   finalizePublishTab,
 } from '../runtime/lib/space_manager.mjs';
-import { readImageDimensions, toChannelsShortTitle } from '../runtime/lib/ego_dom.mjs';
+import {
+  readImageDimensions,
+  toChannelsShortTitle,
+  parseScheduleTime,
+  matchesScheduleTime,
+  analyzeCaptionHashtagState,
+  isDouyinPublishEditorUrl,
+} from '../runtime/lib/ego_dom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -345,6 +356,258 @@ test('ego_dom: readImageDimensions detects PNG vertical and horizontal orientati
     try { fs.unlinkSync(vPath); } catch {}
     try { fs.unlinkSync(hPath); } catch {}
   }
+});
+
+test('space_manager: ensureDesktopViewport rescues narrow display-sleep viewport and clears override on finalize', async () => {
+  // 1. Already meets desktop floor -> native no-op
+  const nativeCalls = [];
+  const nativePage = {
+    async evaluate() {
+      return { innerWidth: 1440, innerHeight: 900, outerWidth: 1456, outerHeight: 980, devicePixelRatio: 1, visibilityState: 'visible' };
+    },
+    async cdp(method, params) {
+      nativeCalls.push([method, params]);
+    },
+  };
+  const nativeRes = await ensureDesktopViewport(nativePage, { settleMs: 0 });
+  assert.equal(nativeRes.ok, true);
+  assert.equal(nativeRes.method, 'native');
+  assert.equal(nativeRes.rescued, false);
+  assert.equal(nativeCalls.length, 0);
+
+  // 2. Narrow 569x325 rescued by Browser.setWindowBounds
+  let winW = 569;
+  let winH = 325;
+  const boundsCalls = [];
+  const boundsPage = {
+    async evaluate() {
+      return { innerWidth: winW, innerHeight: winH, outerWidth: winW + 16, outerHeight: winH + 80, devicePixelRatio: 1, visibilityState: 'visible' };
+    },
+    async cdp(method, params) {
+      boundsCalls.push([method, params]);
+      if (method === 'Browser.getWindowForTarget') {
+        return { windowId: 11, bounds: { width: winW + 16, height: winH + 80, windowState: 'normal' } };
+      }
+      if (method === 'Browser.setWindowBounds') {
+        winW = params.bounds.width;
+        winH = params.bounds.height;
+      }
+    },
+  };
+  const boundsRes = await ensureDesktopViewport(boundsPage, { settleMs: 0 });
+  assert.equal(boundsRes.ok, true);
+  assert.equal(boundsRes.method, 'window_bounds');
+  assert.equal(boundsRes.rescued, true);
+  assert.equal(boundsRes.before.innerWidth, 569);
+  assert.equal(boundsRes.after.innerWidth, 1440);
+  assert.equal(isPageViewportEmulated(boundsPage), false);
+  assert.equal(boundsCalls.some(([m]) => m === 'Emulation.setDeviceMetricsOverride'), false);
+
+  // 3. OS/display-sleep clamped 569x325 -> falls back to Emulation.setDeviceMetricsOverride & clears in finalizePublishTab
+  let emulatedSize = null;
+  const clampedCalls = [];
+  const clampedPage = {
+    label: 'p1',
+    async evaluate() {
+      return {
+        innerWidth: emulatedSize ? emulatedSize.width : 569,
+        innerHeight: emulatedSize ? emulatedSize.height : 325,
+        outerWidth: 585,
+        outerHeight: 405,
+        devicePixelRatio: 1.5,
+        visibilityState: 'visible',
+      };
+    },
+    async cdp(method, params) {
+      clampedCalls.push([method, params]);
+      if (method === 'Browser.getWindowForTarget') {
+        return { windowId: 12, bounds: { width: 585, height: 405, windowState: 'normal' } };
+      }
+      if (method === 'Emulation.setDeviceMetricsOverride') {
+        emulatedSize = { width: params.width, height: params.height };
+      }
+      if (method === 'Emulation.clearDeviceMetricsOverride') {
+        emulatedSize = null;
+      }
+    },
+  };
+  const clampedRes = await ensureDesktopViewport(clampedPage, { settleMs: 0 });
+  assert.equal(clampedRes.ok, true);
+  assert.equal(clampedRes.method, 'device_metrics_override');
+  assert.equal(clampedRes.rescued, true);
+  assert.equal(isPageViewportEmulated(clampedPage), true);
+  assert.equal(getPageViewportEmulationInfo(clampedPage)?.before?.innerWidth, 569);
+  const overrideCall = clampedCalls.find(([m]) => m === 'Emulation.setDeviceMetricsOverride');
+  assert.deepEqual(overrideCall, [
+    'Emulation.setDeviceMetricsOverride',
+    { width: 1440, height: 900, deviceScaleFactor: 1.5, mobile: false },
+  ]);
+
+  let finalized = false;
+  await finalizePublishTab({
+    task: {
+      spaceId: 99,
+      async finish() {
+        finalized = true;
+      },
+    },
+    page: clampedPage,
+    keepCurrent: true,
+  });
+  assert.equal(finalized, true);
+  assert.equal(isPageViewportEmulated(clampedPage), false);
+  assert.equal(clampedCalls.some(([m]) => m === 'Emulation.clearDeviceMetricsOverride'), true);
+
+  // 4. CDP error degrades gracefully
+  const failPage = {
+    async evaluate() {
+      return { innerWidth: 569, innerHeight: 325, outerWidth: 585, outerHeight: 405, devicePixelRatio: 1, visibilityState: 'visible' };
+    },
+    async cdp() {
+      throw new Error('CDP offline');
+    },
+  };
+  const failRes = await ensureDesktopViewport(failPage, { settleMs: 0 });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.method, 'cdp_error');
+  assert.equal(await clearDesktopViewportOverride(failPage), false);
+});
+
+test('fingerprint_guard: flags NARROW_VIEWPORT/VIEWPORT_OVERRIDE_ACTIVE and rescues narrow 569x325 tab in probe', async () => {
+  const baseSignals = {
+    webdriver: false,
+    cdpConsoleLeak: false,
+    automationGlobals: [],
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/142.0.0.0 Safari/537.36',
+    headlessUa: false,
+    uaBrandMismatch: false,
+    hasChromeObject: true,
+    pluginsLength: 5,
+    visibilityState: 'visible',
+    hasFocus: true,
+    outerWidth: 585,
+    outerHeight: 405,
+    innerWidth: 569,
+    innerHeight: 325,
+    noTaskbar: false,
+    platform: 'Win32',
+    languages: ['zh-CN', 'zh', 'en'],
+    timezone: 'Asia/Shanghai',
+    hardwareConcurrency: 16,
+    webglRenderer: 'ANGLE (NVIDIA GeForce RTX 5070 Ti Direct3D11 vs_5_0 ps_5_0)',
+    scrollbarWidth: 15,
+  };
+
+  const narrowEval = evaluateFingerprintSignals(baseSignals, { platform: 'xiaohongshu', env: {} });
+  const narrowFinding = narrowEval.findings.find((f) => f.code === 'NARROW_VIEWPORT');
+  assert.ok(narrowFinding, 'expected NARROW_VIEWPORT finding on 569x325');
+  assert.equal(narrowFinding.severity, 'medium');
+  assert.equal(narrowEval.findings.some((f) => f.code === 'ABNORMAL_WINDOW_SIZE'), false);
+
+  // Probe on an OS-clamped 569x325 tab automatically applies device metrics override and emits VIEWPORT_OVERRIDE_ACTIVE
+  let emulatedSize = null;
+  const cdpCalls = [];
+  const mockPage = {
+    async evaluate(fn) {
+      const src = String(fn);
+      const iw = emulatedSize ? emulatedSize.width : 569;
+      const ih = emulatedSize ? emulatedSize.height : 325;
+      if (src.includes('cdpConsoleLeak')) {
+        return { ...baseSignals, url: 'https://creator.xiaohongshu.com/publish/publish', innerWidth: iw, innerHeight: ih };
+      }
+      return { innerWidth: iw, innerHeight: ih, outerWidth: 585, outerHeight: 405, devicePixelRatio: 1, visibilityState: 'visible' };
+    },
+    async cdp(method, params) {
+      cdpCalls.push([method, params]);
+      if (method === 'Browser.getWindowForTarget') {
+        return { windowId: 22, bounds: { width: 585, height: 405, windowState: 'normal' } };
+      }
+      if (method === 'Emulation.setDeviceMetricsOverride') {
+        emulatedSize = { width: params.width, height: params.height };
+      }
+      if (method === 'Emulation.clearDeviceMetricsOverride') {
+        emulatedSize = null;
+      }
+    },
+  };
+
+  const probe = await runRuntimeFingerprintProbe(mockPage, { platform: 'xiaohongshu', profileId: 'Profile 7' });
+  assert.equal(probe.signals.innerWidth, 1440);
+  assert.equal(probe.signals.innerHeight, 900);
+  assert.equal(probe.signals.viewportRescued, true);
+  assert.equal(probe.signals.viewportOverrideUsed, true);
+  assert.equal(probe.signals.viewportBefore?.innerWidth, 569);
+  assert.equal(probe.findings.some((f) => f.code === 'NARROW_VIEWPORT'), false);
+  const overrideFinding = probe.findings.find((f) => f.code === 'VIEWPORT_OVERRIDE_ACTIVE');
+  assert.ok(overrideFinding, 'expected VIEWPORT_OVERRIDE_ACTIVE low finding');
+  assert.equal(overrideFinding.severity, 'low');
+  assert.equal(await clearDesktopViewportOverride(mockPage), true);
+  assert.equal(cdpCalls.some(([m]) => m === 'Emulation.clearDeviceMetricsOverride'), true);
+});
+
+test('ego_dom: matchesScheduleTime strictly verifies read-back time and rejects Issue #5 mismatch', () => {
+  const expected = parseScheduleTime('2026-12-04 11:00');
+  assert.ok(expected);
+
+  assert.deepEqual(matchesScheduleTime('2026-12-04 11:00', expected), {
+    matched: true,
+    actualNormalized: '2026-12-04 11:00',
+    expectedNormalized: '2026-12-04 11:00',
+  });
+  assert.equal(matchesScheduleTime('2026/12/4 11:00:00', expected).matched, true);
+  assert.equal(matchesScheduleTime('2026年12月4日 11:00', '2026-12-04 11:00').matched, true);
+
+  // Exact Issue #5 regression: UI showed 03:42 while target was 11:00
+  const mismatch = matchesScheduleTime('2026-12-04 03:42', expected);
+  assert.equal(mismatch.matched, false);
+  assert.equal(mismatch.actualNormalized, '2026-12-04 03:42');
+  assert.equal(mismatch.expectedNormalized, '2026-12-04 11:00');
+
+  assert.equal(matchesScheduleTime('', expected).matched, false);
+  assert.equal(matchesScheduleTime('请选择日期和时间', expected).matched, false);
+  assert.equal(matchesScheduleTime('2026-12-04 11:00', null).matched, false);
+});
+
+test('ego_dom: analyzeCaptionHashtagState prevents Douyin hashtag gluing and handles zero-width chars', () => {
+  assert.deepEqual(analyzeCaptionHashtagState('', '猫咪日常'), {
+    endsWithWhitespace: true,
+    endsWithHashTrigger: false,
+    hasStandaloneTopic: false,
+  });
+
+  // Exact Issue #5 regression: glued hashtag `#UU与nn生活日记洗澡警报大逃亡` must NOT pass as standalone `#洗澡警报大逃亡`
+  const glued = analyzeCaptionHashtagState('正文文案\n#UU与nn生活日记洗澡警报大逃亡', '洗澡警报大逃亡');
+  assert.equal(glued.hasStandaloneTopic, false);
+  assert.equal(glued.endsWithWhitespace, false);
+  assert.equal(glued.endsWithHashTrigger, false);
+
+  const separated = analyzeCaptionHashtagState('正文文案\n#UU与nn生活日记 #洗澡警报大逃亡 ', '洗澡警报大逃亡');
+  assert.equal(separated.hasStandaloneTopic, true);
+  assert.equal(separated.endsWithWhitespace, true);
+
+  // `#添加话题` button injected `#` with Draft.js zero-width space
+  const triggered = analyzeCaptionHashtagState('正文文案\n#UU与nn生活日记 #\u200b', '洗澡警报大逃亡');
+  assert.equal(triggered.endsWithHashTrigger, true);
+
+  // `#添加话题` failed to inject `#` -> caller knows to type `#` explicitly
+  const noTrigger = analyzeCaptionHashtagState('正文文案\n#UU与nn生活日记 ', '洗澡警报大逃亡');
+  assert.equal(noTrigger.endsWithHashTrigger, false);
+  assert.equal(noTrigger.endsWithWhitespace, true);
+});
+
+test('ego_dom: isDouyinPublishEditorUrl blocks /content/manage drift and allows publish editor URLs', () => {
+  assert.equal(
+    isDouyinPublishEditorUrl('https://creator.douyin.com/creator-micro/content/post/video?enter_from=publish_page'),
+    true,
+  );
+  assert.equal(isDouyinPublishEditorUrl('https://creator.douyin.com/creator-micro/content/publish'), true);
+  assert.equal(isDouyinPublishEditorUrl('https://creator.douyin.com/creator-micro/content/upload'), true);
+
+  // Exact Issue #5 regression: autoHotspot drifted to /content/manage
+  assert.equal(isDouyinPublishEditorUrl('https://creator.douyin.com/creator-micro/content/manage'), false);
+  assert.equal(isDouyinPublishEditorUrl('https://creator.douyin.com/creator-micro/home'), false);
+  assert.equal(isDouyinPublishEditorUrl('https://www.douyin.com/creator-micro/content/post/video'), false);
+  assert.equal(isDouyinPublishEditorUrl(''), false);
 });
 
 test('static fingerprint regression gate: zero anti-pattern violations across all publishing adapters', () => {

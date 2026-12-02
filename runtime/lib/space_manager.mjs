@@ -9,9 +9,147 @@
  */
 
 const emulatedFocusPages = new WeakSet();
+const emulatedViewportPages = new WeakMap();
+
+export const MIN_DESKTOP_VIEWPORT_WIDTH = 1280;
+export const MIN_DESKTOP_VIEWPORT_HEIGHT = 760;
+export const TARGET_DESKTOP_VIEWPORT_WIDTH = 1440;
+export const TARGET_DESKTOP_VIEWPORT_HEIGHT = 900;
 
 export function isPageFocusEmulated(page) {
   return Boolean(page && emulatedFocusPages.has(page));
+}
+
+export function isPageViewportEmulated(page) {
+  return Boolean(page && emulatedViewportPages.has(page));
+}
+
+export function getPageViewportEmulationInfo(page) {
+  return page ? emulatedViewportPages.get(page) || null : null;
+}
+
+/**
+ * Ensure an Ego Lite publish tab has a usable desktop viewport (preventing display-sleep
+ * 569x325 layout collapse that breaks Xiaohongshu draft save & Douyin bottom bar/schedule picker).
+ *
+ * Strategy:
+ * 1. If current viewport already meets `minWidth x minHeight`, do nothing (`method: 'native'`).
+ * 2. Attempt non-intrusive CDP `Browser.setWindowBounds` when windowState is `'normal'`.
+ * 3. If OS/display sleep clamps the window below the desktop floor, apply CDP
+ *    `Emulation.setDeviceMetricsOverride` (`mobile: false`) and clear it cleanly in `finalizePublishTab`.
+ */
+export async function ensureDesktopViewport(
+  page,
+  {
+    minWidth = MIN_DESKTOP_VIEWPORT_WIDTH,
+    minHeight = MIN_DESKTOP_VIEWPORT_HEIGHT,
+    targetWidth = TARGET_DESKTOP_VIEWPORT_WIDTH,
+    targetHeight = TARGET_DESKTOP_VIEWPORT_HEIGHT,
+    allowDeviceMetricsFallback = true,
+    settleMs = 350,
+  } = {},
+) {
+  if (!page || typeof page.evaluate !== 'function') {
+    return { ok: false, method: 'no_page', rescued: false, before: null, after: null };
+  }
+
+  const probe = async () =>
+    page.evaluate(() => ({
+      innerWidth: Number(window.innerWidth || 0),
+      innerHeight: Number(window.innerHeight || 0),
+      outerWidth: Number(window.outerWidth || 0),
+      outerHeight: Number(window.outerHeight || 0),
+      devicePixelRatio: Number(window.devicePixelRatio || 1),
+      visibilityState: typeof document !== 'undefined' ? document.visibilityState : null,
+    }));
+
+  let before;
+  try {
+    before = await probe();
+  } catch (err) {
+    return { ok: false, method: 'probe_failed', rescued: false, before: null, after: null, error: String(err?.message || err) };
+  }
+
+  const meetsFloor = (vp) =>
+    Boolean(vp && vp.innerWidth >= minWidth && vp.innerHeight >= minHeight);
+
+  if (meetsFloor(before)) {
+    return { ok: true, method: 'native', rescued: false, before, after: before };
+  }
+
+  if (typeof page.cdp !== 'function') {
+    return { ok: false, method: 'no_cdp', rescued: false, before, after: before };
+  }
+
+  let after = before;
+  // 1) Try native Browser.setWindowBounds when windowState is 'normal'
+  try {
+    const winInfo = await page.cdp('Browser.getWindowForTarget');
+    const winState = winInfo?.bounds?.windowState || 'normal';
+    if (winInfo?.windowId != null && winState === 'normal') {
+      const nextW = Math.max(targetWidth, minWidth + 40);
+      const nextH = Math.max(targetHeight, minHeight + 100);
+      await page.cdp('Browser.setWindowBounds', {
+        windowId: winInfo.windowId,
+        bounds: { width: nextW, height: nextH, windowState: 'normal' },
+      });
+      if (settleMs > 0) await new Promise((r) => setTimeout(r, settleMs));
+      after = await probe();
+      if (meetsFloor(after)) {
+        return { ok: true, method: 'window_bounds', rescued: true, before, after };
+      }
+    }
+  } catch {
+    /* fall through to device metrics override */
+  }
+
+  // 2) Display-sleep / OS-clamped fallback: CDP Emulation.setDeviceMetricsOverride
+  if (allowDeviceMetricsFallback) {
+    try {
+      await page.cdp('Emulation.setDeviceMetricsOverride', {
+        width: targetWidth,
+        height: targetHeight,
+        deviceScaleFactor: before.devicePixelRatio > 0 ? before.devicePixelRatio : 1,
+        mobile: false,
+      });
+      emulatedViewportPages.set(page, { before, targetWidth, targetHeight });
+      if (settleMs > 0) await new Promise((r) => setTimeout(r, Math.min(settleMs, 200)));
+      after = await probe();
+      return {
+        ok: meetsFloor(after),
+        method: 'device_metrics_override',
+        rescued: true,
+        before,
+        after,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        method: 'cdp_error',
+        rescued: false,
+        before,
+        after,
+        error: String(err?.message || err),
+      };
+    }
+  }
+
+  return { ok: false, method: 'narrow_unrescued', rescued: false, before, after };
+}
+
+/**
+ * Restore native viewport sizing before handing a tab back to the user.
+ */
+export async function clearDesktopViewportOverride(page) {
+  if (!page || typeof page.cdp !== 'function') return false;
+  if (!emulatedViewportPages.has(page)) return false;
+  emulatedViewportPages.delete(page);
+  try {
+    await page.cdp('Emulation.clearDeviceMetricsOverride');
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -113,6 +251,7 @@ export async function openPublishTab({
   profileId = 'Profile 2',
   platform = 'publish',
   emulateFocus = true,
+  ensureViewport = true,
 } = {}) {
   const resolvedName = sanitizeSpaceName(spaceName || `cp-${platform}-${Date.now()}`);
   const spaces = typeof listTaskSpaces === 'function' ? await listTaskSpaces() : [];
@@ -174,8 +313,13 @@ export async function openPublishTab({
     focusEmulation = await enablePageFocusEmulation(page, { onlyWhenVisible: true });
   }
 
+  let viewportSafeguard = { ok: true, method: 'disabled', rescued: false, before: null, after: null };
+  if (ensureViewport) {
+    viewportSafeguard = await ensureDesktopViewport(page);
+  }
+
   console.log(
-    `[space] ${reusedSpace ? 'reused' : 'created'} spaceId=${task.spaceId} name="${task.name || resolvedName}" page=${page.label || 'p1'} preservedTabs=${existingLabels.length} focusEmulation=${focusEmulation.enabled ? 'on' : focusEmulation.reason}`,
+    `[space] ${reusedSpace ? 'reused' : 'created'} spaceId=${task.spaceId} name="${task.name || resolvedName}" page=${page.label || 'p1'} preservedTabs=${existingLabels.length} focusEmulation=${focusEmulation.enabled ? 'on' : focusEmulation.reason} viewport=${viewportSafeguard.method}${viewportSafeguard.after ? `(${viewportSafeguard.after.innerWidth}x${viewportSafeguard.after.innerHeight})` : ''}`,
   );
 
   return {
@@ -187,12 +331,13 @@ export async function openPublishTab({
     pageLabel: page.label || 'p1',
     existingLabels,
     focusEmulation,
+    viewportSafeguard,
   };
 }
 
 /**
  * Conclude an Ego publish tab cleanly:
- * - Always disables CDP focus emulation before handing the tab back to the user or finishing.
+ * - Always disables CDP focus emulation and clears any viewport override before handing the tab back.
  * - `handoffForUser`: hands Space control directly to the user (login/CAPTCHA) and skips `finish()`.
  * - `keepCurrent`: finishes Space with `keep: 'all'`, handing all tabs (old + new) to user ownership.
  * - `!keepCurrent`: closes ONLY this run's tab while protecting any `existingLabels` from earlier runs.
@@ -206,6 +351,7 @@ export async function finalizePublishTab({
 } = {}) {
   if (page) {
     await disablePageFocusEmulation(page);
+    await clearDesktopViewportOverride(page);
   }
   if (!task) return { action: 'noop' };
 
@@ -253,7 +399,7 @@ export async function snapshotSpaceTabs(task) {
 export async function adoptNewTabIfOpened(
   task,
   beforeSet,
-  { waitMs = 3500, pollMs = 300, emulateFocus = true } = {},
+  { waitMs = 3500, pollMs = 300, emulateFocus = true, ensureViewport = true } = {},
 ) {
   if (!task || typeof task.tabs !== 'function' || !(beforeSet instanceof Set) || beforeSet.size === 0) return null;
   const deadline = Date.now() + waitMs;
@@ -265,6 +411,9 @@ export async function adoptNewTabIfOpened(
         const adopted = tab.label ? task.page(tab.label) : await task.adopt(tab.page);
         if (emulateFocus && adopted) {
           await enablePageFocusEmulation(adopted, { onlyWhenVisible: true });
+        }
+        if (ensureViewport && adopted) {
+          await ensureDesktopViewport(adopted);
         }
         console.log(`[space] adopted popup tab targetId=${tid} label=${adopted?.label || '?'} url=${tab.url || ''}`);
         return adopted;
