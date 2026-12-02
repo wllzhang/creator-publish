@@ -35,6 +35,8 @@ node runtime/run.mjs --platform kdp_ebook \
   --author-first A --author-last B
 ```
 
+Add `--submit` (or `--mode submit`) to confirm publish; omit (or pass `--mode draft`) to save draft only.
+
 ## helper tools (`runtime/novel/tools/`)
 
 - `python runtime/novel/tools/make_kdp_cover.py --out C:/abs/cover.jpg --title "..." --subtitle "..." --author "..."`

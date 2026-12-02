@@ -32,3 +32,5 @@ node runtime/run.mjs --platform ximalaya_audio \
   --intro-file C:/abs/intro.txt \
   --cover C:/abs/cover.png
 ```
+
+Add `--submit` (or `--mode submit`) to confirm publish; omit (or pass `--mode draft`) to stop before confirm (`ready_for_review`). In submit mode, the adapter polls for Ant Design error/rate-limit Toasts and verifies redirect away from `/webCenter/upload` or an explicit publish-success receipt, failing closed (`rate_limited` / `failed` / `submit_unconfirmed`, `submitted: false`, exit `1`) otherwise.

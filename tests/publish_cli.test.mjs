@@ -222,3 +222,82 @@ test('runtime/run.mjs fanqie_short validates --mode draft|submit, --submit, --tr
   assert.equal(rBareTrial.status, 2);
   assert.match(rBareTrial.stderr, /invalid --trial/);
 });
+
+test('runtime/run.mjs ximalaya_audio and kdp_ebook validate --mode draft|submit and numeric flags in --check mode', () => {
+  const runMjs = path.join(ROOT, 'runtime', 'run.mjs');
+  const dummyFile = path.join(ROOT, 'package.json');
+
+  // Ximalaya: default draft vs --mode submit vs invalid --mode
+  const xmBase = [
+    runMjs,
+    '--platform',
+    'ximalaya_audio',
+    '--profile-id',
+    'Profile 2',
+    '--album-id',
+    '999',
+    '--title',
+    '测试单集标题',
+    '--mp3',
+    dummyFile,
+    '--intro',
+    '单集简介内容',
+    '--check',
+  ];
+  const xmDefault = spawnSync(process.execPath, xmBase, { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(xmDefault.status, 0, xmDefault.stderr);
+  assert.equal(JSON.parse(xmDefault.stdout).submit, false);
+
+  const xmSubmit = spawnSync(process.execPath, [...xmBase, '--mode', 'submit'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(xmSubmit.status, 0, xmSubmit.stderr);
+  assert.equal(JSON.parse(xmSubmit.stdout).submit, true);
+
+  const xmBadMode = spawnSync(process.execPath, [...xmBase, '--mode', 'ready'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(xmBadMode.status, 2);
+  assert.match(xmBadMode.stderr, /invalid --mode/);
+
+  // KDP: default draft vs --mode submit vs invalid --list-price
+  const kdpBase = [
+    runMjs,
+    '--platform',
+    'kdp_ebook',
+    '--profile-id',
+    'Profile 2',
+    '--epub',
+    dummyFile,
+    '--cover',
+    dummyFile,
+    '--title',
+    'Sample Book Title',
+    '--check',
+  ];
+  const kdpDefault = spawnSync(process.execPath, kdpBase, { encoding: 'utf8', timeout: 10_000 });
+  assert.equal(kdpDefault.status, 0, kdpDefault.stderr);
+  const kdpPlan = JSON.parse(kdpDefault.stdout);
+  assert.equal(kdpPlan.mode, 'draft');
+  assert.equal(kdpPlan.submit, false);
+  assert.equal(kdpPlan.list_price, 3.99);
+
+  const kdpSubmit = spawnSync(process.execPath, [...kdpBase, '--mode', 'submit', '--list-price', '4.99'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(kdpSubmit.status, 0, kdpSubmit.stderr);
+  const kdpSubmitPlan = JSON.parse(kdpSubmit.stdout);
+  assert.equal(kdpSubmitPlan.mode, 'submit');
+  assert.equal(kdpSubmitPlan.submit, true);
+  assert.equal(kdpSubmitPlan.list_price, 4.99);
+
+  const kdpBadPrice = spawnSync(process.execPath, [...kdpBase, '--list-price', '--submit'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(kdpBadPrice.status, 2);
+  assert.match(kdpBadPrice.stderr, /invalid --list-price/);
+});

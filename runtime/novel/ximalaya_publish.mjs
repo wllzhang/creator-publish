@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-/** Ximalaya: --profile-id --album-id --title --mp3 --intro|--intro-file [--cover] [--lrc] [--result-file] [--submit] [--check] */
+/** Ximalaya: --profile-id --album-id --title --mp3 --intro|--intro-file [--cover] [--lrc] [--mode draft|submit] [--submit] [--result-file] [--check] */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, need } from '../lib/cli_args.mjs';
 import { runEgoMjs, tmpJoin } from '../lib/ego_util.mjs';
+import { enforceSubmitResultExitCode, resolvePublishMode } from '../lib/submit_verify.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MJS = path.join(HERE, 'ximalaya_ego.mjs');
@@ -47,6 +48,14 @@ if (lrc && !fs.existsSync(lrc)) {
   process.exit(2);
 }
 
+let modeCfg;
+try {
+  modeCfg = resolvePublishMode(args);
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
+}
+
 const resultPath = args['result-file']
   ? path.resolve(args['result-file'])
   : tmpJoin('creator-publish-ximalaya-result.json');
@@ -61,7 +70,8 @@ const plan = {
   lrc: lrc ? lrc.replace(/\\/g, '/') : '',
   cover: cover ? cover.replace(/\\/g, '/') : '',
   album_id: albumId,
-  submit: !!args.submit,
+  mode: modeCfg.mode,
+  submit: modeCfg.submit,
   ai: !args['no-ai'],
   profileId,
   profile_id: profileId,
@@ -87,4 +97,12 @@ try {
   try { fs.unlinkSync(runPath); } catch { /* ok */ }
 }
 if (fs.existsSync(resultPath)) console.log(fs.readFileSync(resultPath, 'utf8'));
-process.exit(code);
+const checked = enforceSubmitResultExitCode({
+  exitCode: code,
+  resultPath,
+  submitRequested: plan.submit,
+});
+if (checked.forcedFailure) {
+  console.error(`[ximalaya_audio] submit verification guard rejected exit 0 (${checked.reason})`);
+}
+process.exit(checked.exitCode);

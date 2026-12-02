@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-/** KDP: --profile-id --epub --cover --title [metadata flags] [--ai-generated yes|no] [--result-file] [--submit] [--check] */
+/** KDP: --profile-id --epub --cover --title [metadata flags] [--ai-generated yes|no] [--mode draft|submit] [--submit] [--result-file] [--check] */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, need } from '../lib/cli_args.mjs';
 import { findEgoExe, runEgoMjs, tmpJoin } from '../lib/ego_util.mjs';
+import { enforceSubmitResultExitCode, resolvePublishMode } from '../lib/submit_verify.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MJS = path.join(HERE, 'kdp_ego.mjs');
@@ -35,6 +36,24 @@ if (rawAi !== 'yes' && rawAi !== 'no') {
   process.exit(2);
 }
 
+let modeCfg;
+try {
+  modeCfg = resolvePublishMode(args);
+} catch (e) {
+  console.error(e.message);
+  process.exit(2);
+}
+
+if (args['list-price'] !== undefined && (typeof args['list-price'] === 'boolean' || String(args['list-price']).trim() === '')) {
+  console.error('invalid --list-price (expected positive number):', args['list-price']);
+  process.exit(2);
+}
+const listPrice = args['list-price'] !== undefined ? Number(args['list-price']) : 3.99;
+if (!Number.isFinite(listPrice) || listPrice <= 0) {
+  console.error('invalid --list-price (expected positive number):', args['list-price']);
+  process.exit(2);
+}
+
 const desc = readDesc(args) || `<p>${title}</p>`;
 const keywords = String(args.keywords || '')
   .split(',')
@@ -57,9 +76,10 @@ const cfg = {
   keywords,
   epub_file: epub.replace(/\\/g, '/'),
   cover_file: cover.replace(/\\/g, '/'),
-  list_price: args['list-price'] ? Number(args['list-price']) : 3.99,
+  list_price: listPrice,
   ai_generated: rawAi,
-  submit: !!args.submit,
+  mode: modeCfg.mode,
+  submit: modeCfg.submit,
   result_file: resultPath,
 };
 console.log(JSON.stringify({ ...cfg, description_html: undefined }, null, 2));
@@ -84,4 +104,13 @@ try {
   try { fs.unlinkSync(runPath); } catch { /* ok */ }
 }
 if (fs.existsSync(resultPath)) console.log(fs.readFileSync(resultPath, 'utf8'));
-process.exit(code);
+const checked = enforceSubmitResultExitCode({
+  exitCode: code,
+  resultPath,
+  submitRequested: cfg.submit,
+  acceptedSubmitStatuses: ['submitted', 'live', 'in_review'],
+});
+if (checked.forcedFailure) {
+  console.error(`[kdp_ebook] submit verification guard rejected exit 0 (${checked.reason})`);
+}
+process.exit(checked.exitCode);
