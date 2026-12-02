@@ -383,3 +383,27 @@ function classifyDim(width, height) {
   return { width, height, orientation };
 }
 
+/**
+ * Sanitize a raw title into a WeChat Channels compliant short title (<= 16 chars).
+ *
+ * WeChat Channels enforces a strict character whitelist on short titles:
+ * "标题包含特殊字符，符号仅支持书名号、引号、冒号、加号、问号、百分号、摄氏度，逗号可用空格代替"
+ * Allowed punctuation: 《》 "" '' “” ‘’ : ： + ? ？ % ℃ and spaces.
+ * All other punctuation (e.g. ｜, |, ！, !, —, -, ，, ,, 【】, 「」, etc.) is replaced with spaces.
+ */
+export function toChannelsShortTitle(raw, { maxChars = 16 } = {}) {
+  const s = String(raw || '')
+    .replace(/＋/g, '+')
+    .replace(/％/g, '%')
+    .replace(/[^\p{L}\p{N}《》"'“”‘’:：+?？%℃\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const chars = Array.from(s);
+  if (chars.length <= maxChars) return s;
+  return chars
+    .slice(0, maxChars)
+    .join('')
+    .replace(/[:：\s]+$/, '')
+    .trim();
+}
+

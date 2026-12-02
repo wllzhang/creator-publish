@@ -16,6 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadJob } from './lib/load_job.mjs';
 import { createHumanSession, sleep } from './lib/human_ego.mjs';
+import { disablePageFocusEmulation } from './lib/space_manager.mjs';
 import {
   runRuntimeFingerprintProbe,
   scanCodebaseAntiPatterns,
@@ -223,5 +224,6 @@ try {
     },
   });
 } finally {
+  await disablePageFocusEmulation(page);
   await task.finish({ keep: job.keepOpen ? [page.label || 'p1'] : [] });
 }

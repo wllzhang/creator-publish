@@ -29,6 +29,7 @@ import {
   parseScheduleTime,
   suppressNativeFileDialog,
   readImageDimensions,
+  toChannelsShortTitle,
 } from '../lib/ego_dom.mjs';
 import { declareChannelsAiGenerated } from '../lib/ai_declare.mjs';
 
@@ -36,16 +37,6 @@ function existingFileOrNull(p) {
   if (!p) return null;
   const full = abs(p);
   return full && fs.existsSync(full.replace(/\//g, path.sep)) ? full : null;
-}
-
-function toChannelsShortTitle(raw) {
-  const s = String(raw || '')
-    .replace(/[，,]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  const chars = Array.from(s);
-  if (chars.length <= 16) return s;
-  return chars.slice(0, 16).join('').replace(/[，。；：、,\s]+$/, '');
 }
 
 const { job } = loadJob();

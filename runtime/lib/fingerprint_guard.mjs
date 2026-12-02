@@ -17,6 +17,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { enablePageFocusEmulation } from './space_manager.mjs';
 
 export const REPORT_PREFIX = 'CREATOR_PUBLISH_REPORT=';
 const CN_PLATFORMS = new Set(['douyin', 'bilibili', 'weixin_channels', 'xiaohongshu', 'wechat_mp']);
@@ -213,7 +214,10 @@ export function evaluateFingerprintSignals(signals = {}, { platform = '', env = 
 /**
  * Run zero-DOM-mutation live fingerprint probe inside an Ego Lite page.
  */
-export async function runRuntimeFingerprintProbe(page, { platform = '', profileId = '' } = {}) {
+export async function runRuntimeFingerprintProbe(
+  page,
+  { platform = '', profileId = '', ensureFocus = true } = {},
+) {
   const signals = await page.evaluate(() => {
     // 1. Live CDP console serialization leak trap (verifies Ego's `egoAutomated` protection)
     let cdpConsoleLeak = false;
@@ -342,6 +346,18 @@ export async function runRuntimeFingerprintProbe(page, { platform = '', profileI
       scrollbarWidth,
     };
   });
+
+  let focusEmulated = false;
+  if (ensureFocus && signals.visibilityState === 'visible' && signals.hasFocus === false) {
+    const res = await enablePageFocusEmulation(page, { onlyWhenVisible: true });
+    if (res.enabled) {
+      focusEmulated = true;
+      if (typeof res.hasFocus === 'boolean') {
+        signals.hasFocus = res.hasFocus;
+      }
+    }
+  }
+  signals.focusEmulated = focusEmulated;
 
   const evaluated = evaluateFingerprintSignals(signals, { platform });
   return {
