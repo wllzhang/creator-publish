@@ -8,10 +8,11 @@
 import fs from 'node:fs';
 
 const FANQIE_CONFIRM_DIALOG_RE = /提交确认/;
+const FANQIE_PROGRESSION_MODAL_RE = /我已阅读并同意|仅基础检测|继续发布/;
 const FANQIE_ACTIONABLE_MODAL_RE = /提交确认|我已阅读并同意|仅基础检测|继续发布/;
 
 const BENIGN_FANQIE_TOAST_RE =
-  /^(?:(?:草稿)?(?:自动)?保存成功|已(?:自动)?保存(?:草稿)?|存草稿成功|已存(?:至)?草稿箱?|封面上传成功|上传成功|操作成功)[！!。.,，\s]*$/;
+  /^(?:(?:草稿)?(?:自动)?保存成功|草稿已(?:自动)?保存|已(?:自动)?保存(?:草稿|至草稿箱?)?|存草稿成功|已存(?:至)?草稿箱?|封面上传成功|上传成功|操作成功)[！!。.,，\s]*$/;
 
 const RATE_LIMIT_RE =
   /(?:单日|今日|每日|每天|当日|当天|本日|本周|每月|发布|提交|投稿).{0,12}(?:上限|限额|限制|最多|已满|超限)|(?:达到|已达|超过|超出).{0,10}(?:上限|限额|限制|次数)|最多(?:发布|提交|发表)\s*\d+|限流|超限|频率(?:过快|过高)|操作(?:过于)?频繁|提交(?:过于)?频繁|请?(?:明日|明天|次日)(?:再试|重试)|请稍后(?:再试|重试)|rate[\s_-]?limit|daily[\s_-]?limit|quota\s*exceeded|too\s*many\s*(?:requests|submissions|posts)/i;
@@ -67,9 +68,16 @@ export function isFanqieDraftOrEditorUrl(rawUrl) {
   if (!s) return false;
   try {
     const u = new URL(s);
-    return /\/publish-short(?:\/|$)|\/short-draft(?:\/|$)|\/draft(?:\/|$)/i.test(u.pathname);
+    if (/\/publish-short(?:\/|$)|\/(?:short[-_]?)?draft(?:[-_a-z0-9]*)?(?:\/|$)/i.test(u.pathname)) {
+      return true;
+    }
+    for (const key of ['tab', 'status', 'type']) {
+      const val = u.searchParams.get(key);
+      if (val && /^draft/i.test(val.trim())) return true;
+    }
+    return false;
   } catch {
-    return /publish-short|short-draft|\/draft(?:\/|\?|$)/i.test(s);
+    return /publish-short|(?:short[-_]?)?draft(?:[-_a-z0-9]*)?(?:\/|\?|$)|[?&](?:tab|status|type)=draft/i.test(s);
   }
 }
 
@@ -125,6 +133,8 @@ export function classifyFanqieFeedback({
   errorToasts = [],
   modals = [],
   bodyText = '',
+  url = '',
+  editorVisible = null,
   phase = 'post_confirm',
 } = {}) {
   const normToasts = normalizeFeedbackTexts(toasts);
@@ -135,13 +145,15 @@ export function classifyFanqieFeedback({
   const nonBenignToasts = normToasts.filter((t) => !BENIGN_FANQIE_TOAST_RE.test(t));
   const nonBenignErrorToasts = normErrorToasts.filter((t) => !BENIGN_FANQIE_TOAST_RE.test(t));
 
-  // 1. Rate-limit / daily quota check (highest priority across toasts and modals)
+  // 1. Rate-limit / daily quota check (highest priority across toasts and non-progression modals)
   for (const t of [...nonBenignErrorToasts, ...nonBenignToasts]) {
     if (RATE_LIMIT_RE.test(t)) {
       return { kind: 'rate_limited', message: t, source: 'toast' };
     }
   }
   for (const m of normModals) {
+    // Skip pre-confirm agreement / check progression modals whose policy prose may mention daily limits
+    if (phase === 'pre_confirm' && FANQIE_PROGRESSION_MODAL_RE.test(m)) continue;
     if (RATE_LIMIT_RE.test(m)) {
       return { kind: 'rate_limited', message: m.slice(0, 240), source: 'modal' };
     }
@@ -161,12 +173,10 @@ export function classifyFanqieFeedback({
     }
   }
 
-  // 4. Error modals (skip benign confirm dialog or pre-confirm actionable progression modals)
+  // 4. Error modals (skip pre-confirm actionable progression modals and post-confirm 提交确认 disclaimer modal)
   for (const m of normModals) {
     if (phase === 'pre_confirm' && FANQIE_ACTIONABLE_MODAL_RE.test(m)) continue;
-    if (phase === 'post_confirm' && FANQIE_CONFIRM_DIALOG_RE.test(m) && !FANQIE_ERROR_FEEDBACK_RE.test(m)) {
-      continue;
-    }
+    if (phase === 'post_confirm' && FANQIE_CONFIRM_DIALOG_RE.test(m)) continue;
     if (FANQIE_ERROR_FEEDBACK_RE.test(m) && !isFanqieSuccessText(m, { allowGenericSubmitOk: true })) {
       return { kind: 'error', message: m.slice(0, 240), source: 'modal' };
     }
@@ -180,11 +190,15 @@ export function classifyFanqieFeedback({
   }
   for (const m of normModals) {
     if (FANQIE_CONFIRM_DIALOG_RE.test(m)) continue;
+    if (phase === 'pre_confirm' && FANQIE_ACTIONABLE_MODAL_RE.test(m)) continue;
     if (isFanqieSuccessText(m, { allowGenericSubmitOk: true })) {
       return { kind: 'success_receipt', message: m.slice(0, 240), source: 'modal' };
     }
   }
-  if (isFanqieSuccessText(cleanBody, { allowGenericSubmitOk: false })) {
+  // Never match bodyText while in pre_confirm or while still on the draft editor with editor visible
+  const allowBodySuccess =
+    phase === 'post_confirm' && (!isFanqieDraftOrEditorUrl(url) || editorVisible === false);
+  if (allowBodySuccess && isFanqieSuccessText(cleanBody, { allowGenericSubmitOk: false })) {
     const match = cleanBody.match(FANQIE_STRONG_SUCCESS_RE);
     return { kind: 'success_receipt', message: match ? match[0] : '发布成功', source: 'body' };
   }
@@ -203,8 +217,10 @@ export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
     errorToasts = [],
     modals = [],
     bodyText = '',
+    editorVisible = null,
     confirmModalVisible = false,
     confirmClicked = true,
+    submitRequested = true,
     phase = 'post_confirm',
   } = snapshot;
 
@@ -226,7 +242,15 @@ export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
     };
   }
 
-  const feedback = classifyFanqieFeedback({ toasts, errorToasts, modals, bodyText, phase });
+  const feedback = classifyFanqieFeedback({
+    toasts,
+    errorToasts,
+    modals,
+    bodyText,
+    url,
+    editorVisible,
+    phase,
+  });
   if (feedback.kind === 'rate_limited') {
     return {
       state: 'rate_limited',
@@ -244,6 +268,16 @@ export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
     };
   }
 
+  // Draft mode (submitRequested === false) must never short-circuit to submitted
+  if (submitRequested === false) {
+    return {
+      state: 'pending',
+      reason: isFanqieDraftOrEditorUrl(url) ? 'still_on_draft_editor' : 'draft_mode_awaiting_review',
+      message: '',
+      feedback,
+    };
+  }
+
   if (isFanqieManageUrl(url)) {
     return {
       state: 'submitted',
@@ -253,7 +287,7 @@ export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
     };
   }
 
-  if (feedback.kind === 'success_receipt' && !confirmModalVisible) {
+  if (phase === 'post_confirm' && feedback.kind === 'success_receipt' && !confirmModalVisible) {
     return {
       state: 'submitted',
       reason: 'explicit_success_receipt',
@@ -285,7 +319,7 @@ export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
 }
 
 /**
- * Produce the fail-closed terminal verdict when post-submit polling expires without confirmation.
+ * Produce the fail-closed terminal verdict when post-submit or pre-confirm polling expires without confirmation.
  */
 export function finalizeFanqieSubmitTimeout({
   lastSnapshot = {},
@@ -293,6 +327,7 @@ export function finalizeFanqieSubmitTimeout({
   collectedErrorToasts = [],
   collectedModals = [],
   confirmClicked = true,
+  phase = 'post_confirm',
   timeoutMs = 20000,
 } = {}) {
   const mergedToasts = normalizeFeedbackTexts([...collectedToasts, ...(lastSnapshot.toasts || [])]);
@@ -307,8 +342,9 @@ export function finalizeFanqieSubmitTimeout({
     toasts: mergedToasts,
     errorToasts: mergedErrorToasts,
     modals: mergedModals,
-    confirmClicked,
-    phase: 'post_confirm',
+    confirmClicked: phase === 'post_confirm' ? confirmClicked : true,
+    submitRequested: true,
+    phase,
   });
 
   if (finalCheck.state === 'submitted') {
@@ -341,12 +377,21 @@ export function finalizeFanqieSubmitTimeout({
     : url
       ? `当前页面 (${url}) 未出现发布成功回执`
       : '页面状态未知且未出现发布成功回执';
+  const waitPrefix =
+    phase === 'pre_confirm'
+      ? `点击「下一步」后等待 ${Math.round(timeoutMs / 1000)}s 未到达「提交确认」或未检测到发布成功回执`
+      : `点击提交确认后等待 ${Math.round(timeoutMs / 1000)}s 未检测到成功跳转或发布成功回执`;
 
   return {
     status: 'submit_unconfirmed',
     submitted: false,
-    reason: onDraft ? 'timeout_still_on_draft_editor' : 'timeout_without_confirmation',
-    error: `点击提交确认后等待 ${Math.round(timeoutMs / 1000)}s 未检测到成功跳转或发布成功回执，${locHint}${toastHint}`,
+    reason:
+      phase === 'pre_confirm'
+        ? 'pre_confirm_timeout'
+        : onDraft
+          ? 'timeout_still_on_draft_editor'
+          : 'timeout_without_confirmation',
+    error: `${waitPrefix}，${locHint}${toastHint}`,
     toasts: mergedToasts,
     errorToasts: mergedErrorToasts,
   };
@@ -387,7 +432,12 @@ export async function pollPostSubmitVerification({
 
   while (nowFn() < deadline) {
     const snap = await probe();
-    lastSnapshot = snap || lastSnapshot;
+    if (snap) {
+      lastSnapshot = {
+        ...snap,
+        url: snap.url || lastSnapshot.url || '',
+      };
+    }
     if (Array.isArray(snap?.toasts) && snap.toasts.length) toastsAcc.push(...snap.toasts);
     if (Array.isArray(snap?.errorToasts) && snap.errorToasts.length) errorToastsAcc.push(...snap.errorToasts);
     if (Array.isArray(snap?.modals) && snap.modals.length) modalsAcc.push(...snap.modals);

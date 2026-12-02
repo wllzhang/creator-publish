@@ -341,3 +341,107 @@ test('pollPostSubmitVerification captures ephemeral Toast, tolerates navigating 
     assert.match(outcome.error, /publish-short\/7714642053920997950/);
   }
 });
+
+test('review regressions: editor prose/notices, long agreement modals, fading confirm modal, draft query URLs, and navigating URL preservation', async () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950?enter_from=NEWCHAPTER_1';
+
+  // P0 #1: Story prose or editor banner containing "发布成功" on /publish-short/<id> with editorVisible=true MUST NOT trigger submitted=true
+  const proseOnEditor = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    toasts: [],
+    errorToasts: [],
+    modals: [],
+    bodyText: '温馨提示：短故事发布成功后将自动进入审核队列。主角看到发布成功四个字笑了。',
+    editorVisible: true,
+    confirmModalVisible: false,
+    confirmClicked: true,
+    phase: 'post_confirm',
+  });
+  assert.equal(proseOnEditor.state, 'pending');
+
+  // P0 #1b: Pre-confirm phase & draft mode MUST NOT short-circuit to submitted from bodyText or agreement modal
+  const preConfirmModalSuccessPhrase = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    modals: ['请阅读并同意发布协议：作品发布成功后进入审核 [buttons: 我已阅读并同意]'],
+    bodyText: '发布成功',
+    editorVisible: true,
+    submitRequested: false,
+    phase: 'pre_confirm',
+  });
+  assert.equal(preConfirmModalSuccessPhrase.state, 'pending');
+
+  // P0 #2: Long pre-confirm agreement modal with footer button summary mentioning policy daily limits & 违规词 MUST NOT false-abort
+  const longAgreement = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    modals: ['短故事原创承诺书：严禁抄袭、违规、涉黄、敏感词，每位作者单日最多发布5篇，超出限制请明日再试... [buttons: 取消 | 我已阅读并同意]'],
+    phase: 'pre_confirm',
+  });
+  assert.equal(longAgreement.state, 'pending');
+
+  // P0 #3: Fading "提交确认" modal with compliance disclaimer text at +150ms post_confirm MUST NOT false-abort
+  const fadingConfirm = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    modals: ['提交确认 请确认内容不含违规、敏感词或抄袭，否则审核不通过 [buttons: 取消 | 确定]'],
+    confirmModalVisible: true,
+    confirmClicked: true,
+    phase: 'post_confirm',
+  });
+  assert.equal(fadingConfirm.state, 'pending');
+
+  // P1 #4: "草稿已自动保存" is benign (neither error nor publish success)
+  const benignDraft = classifyFanqieFeedback({
+    toasts: ['草稿已自动保存'],
+    errorToasts: ['草稿已自动保存'],
+    url: editorUrl,
+    phase: 'post_confirm',
+  });
+  assert.equal(benignDraft.kind, 'none');
+
+  // P1 #5: Pre-confirm timeout does not misclassify dismissed agreement modal as post-confirm error
+  const preTimeout = finalizeFanqieSubmitTimeout({
+    lastSnapshot: { url: editorUrl, toasts: [], errorToasts: [], modals: [], bodyText: '' },
+    collectedModals: ['原创协议：严禁违规抄袭 [buttons: 我已阅读并同意]'],
+    confirmClicked: false,
+    phase: 'pre_confirm',
+    timeoutMs: 60000,
+  });
+  assert.equal(preTimeout.status, 'submit_unconfirmed');
+  assert.equal(preTimeout.submitted, false);
+  assert.equal(preTimeout.reason, 'pre_confirm_timeout');
+  assert.match(preTimeout.error, /未到达「提交确认」/);
+
+  // P2 #6: Draft-box URL variants & tab=draft query are rejected from manage/left-editor
+  for (const draftVariant of [
+    'https://fanqienovel.com/main/writer/short-draft-box',
+    'https://fanqienovel.com/main/writer/draft-box',
+    'https://fanqienovel.com/main/writer/short-manage?tab=draft',
+    'https://fanqienovel.com/main/writer/short-manage?status=drafts',
+  ]) {
+    assert.equal(isFanqieDraftOrEditorUrl(draftVariant), true, `expected draft URL: ${draftVariant}`);
+    assert.equal(isFanqieManageUrl(draftVariant), false, `must not treat as manage URL: ${draftVariant}`);
+    assert.equal(isFanqieLeftEditorToWriterUrl(draftVariant), false, `must not treat as left-editor URL: ${draftVariant}`);
+  }
+
+  // P2 #8: pollPostSubmitVerification preserves last known URL across navigating frame with empty url
+  {
+    let clock = 0;
+    const frames = [
+      { url: editorUrl, toasts: [], errorToasts: [], modals: [], navigating: false },
+      { url: '', toasts: [], errorToasts: [], modals: [], navigating: true },
+    ];
+    let idx = 0;
+    const outcome = await pollPostSubmitVerification({
+      probe: async () => frames[Math.min(idx++, frames.length - 1)],
+      evaluate: (snap) => evaluateFanqieSubmitSnapshot({ ...snap, confirmClicked: true, phase: 'post_confirm' }),
+      finalize: (ctx) => finalizeFanqieSubmitTimeout({ ...ctx, confirmClicked: true }),
+      timeoutMs: 1200,
+      intervalMs: 400,
+      initialDelayMs: 100,
+      navigatingDelayMs: 500,
+      sleepFn: async (ms) => { clock += ms; },
+      nowFn: () => clock,
+    });
+    assert.equal(outcome.status, 'submit_unconfirmed');
+    assert.equal(outcome.url, editorUrl);
+  }
+});

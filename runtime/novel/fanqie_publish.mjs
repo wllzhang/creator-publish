@@ -50,6 +50,10 @@ try {
   console.error(e.message);
   process.exit(2);
 }
+if (args.trial !== undefined && (typeof args.trial === 'boolean' || String(args.trial).trim() === '')) {
+  console.error('invalid --trial (expected number 1..100):', args.trial);
+  process.exit(2);
+}
 const trialRaw = args.trial !== undefined ? Number(args.trial) : 75;
 if (!Number.isFinite(trialRaw) || trialRaw < 1 || trialRaw > 100) {
   console.error('invalid --trial (expected number 1..100):', args.trial);

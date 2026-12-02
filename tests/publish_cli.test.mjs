@@ -207,11 +207,18 @@ test('runtime/run.mjs fanqie_short validates --mode draft|submit, --submit, --tr
   assert.equal(rBadMode.status, 2);
   assert.match(rBadMode.stderr, /invalid --mode/);
 
-  // Invalid --trial -> exit 2
+  // Invalid --trial -> exit 2 (both non-numeric and bare boolean flag)
   const rBadTrial = spawnSync(process.execPath, [...baseArgs, '--trial', 'abc'], {
     encoding: 'utf8',
     timeout: 10_000,
   });
   assert.equal(rBadTrial.status, 2);
   assert.match(rBadTrial.stderr, /invalid --trial/);
+
+  const rBareTrial = spawnSync(process.execPath, [...baseArgs, '--trial', '--submit'], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(rBareTrial.status, 2);
+  assert.match(rBareTrial.stderr, /invalid --trial/);
 });

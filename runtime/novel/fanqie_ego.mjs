@@ -79,27 +79,32 @@ async function captureFailureScreenshot(label = "creator-publish-fanqie-submit-s
   }
 }
 
-async function probeFanqiePageState() {
+async function probeFanqiePageState({ baselineAlerts = [] } = {}) {
   try {
-    return await page.evaluate(() => {
+    return await page.evaluate((ignoredAlerts) => {
+      const ignored = new Set(Array.isArray(ignoredAlerts) ? ignoredAlerts : []);
       const isVisible = (el) => {
         if (!el) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
-          return false;
-        }
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+            return false;
+          }
+        }
+        return true;
       };
 
+      // 仅采集浮层 Toast / Notification（排除页内静态 .arco-alert / .byte-alert 横幅）
       const toastSelector = [
         ".arco-message",
         ".byte-message",
         ".arco-notification",
         ".byte-notification",
-        '[role="alert"]',
         '[class*="message-notice"]',
         '[class*="toast"]',
+        '[role="alert"]',
       ].join(", ");
       const errorClassRe = /error|warning|warn|danger|fail/i;
 
@@ -108,12 +113,21 @@ async function probeFanqiePageState() {
       const seenToasts = new Set();
       for (const el of document.querySelectorAll(toastSelector)) {
         if (!isVisible(el)) continue;
+        if (el.closest(".arco-alert, .byte-alert")) continue;
+        const isGenericRoleAlert =
+          el.getAttribute("role") === "alert" &&
+          !el.matches(".arco-message, .byte-message, .arco-notification, .byte-notification") &&
+          !el.closest(".arco-message, .byte-message, .arco-notification, .byte-notification, [class*='toast']");
+        if (isGenericRoleAlert) {
+          const pos = window.getComputedStyle(el).position;
+          if (pos !== "fixed" && pos !== "absolute") continue;
+        }
         const inner =
           el.querySelector(
             ".arco-message-content, .byte-message-content, .arco-notification-content, .byte-notification-content",
           ) || el;
         const txt = (inner.innerText || "").replace(/\s+/g, " ").trim();
-        if (!txt || txt.length > 300 || seenToasts.has(txt)) continue;
+        if (!txt || txt.length > 300 || seenToasts.has(txt) || ignored.has(txt)) continue;
         seenToasts.add(txt);
         toasts.push(txt);
         const cls = `${el.className || ""} ${el.parentElement?.className || ""}`;
@@ -133,24 +147,55 @@ async function probeFanqiePageState() {
         if (!isVisible(m)) continue;
         const txt = (m.innerText || "").replace(/\s+/g, " ").trim();
         if (!txt) continue;
-        modals.push(txt.slice(0, 400));
+        // 显式保留弹窗底部按钮文案，避免超长协议文本截断后丢失「我已阅读并同意 / 继续发布」标识
+        const btnLabels = [...m.querySelectorAll("button")]
+          .filter((b) => !b.disabled && isVisible(b))
+          .map((b) => (b.innerText || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        const summary = btnLabels.length
+          ? `${txt.slice(0, 400)} [buttons: ${btnLabels.join(" | ")}]`
+          : txt.slice(0, 400);
+        modals.push(summary);
         if (txt.includes("提交确认")) confirmModalVisible = true;
       }
 
-      const bodyText = (document.body?.innerText || "").slice(0, 4000);
+      // 采集非编辑区的可见页面文案，避免把小说正文/标题里的「发布成功」等词误判为平台回执
+      const editorEl = document.querySelector('div[contenteditable="true"], .ProseMirror');
+      const editorVisible = isVisible(editorEl);
+      const bodyChunks = [];
+      if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        let totalLen = 0;
+        while ((node = walker.nextNode()) && totalLen < 4000) {
+          const parent = node.parentElement;
+          if (!parent) continue;
+          if (parent.closest('div[contenteditable="true"], .ProseMirror, textarea, input, script, style, noscript')) {
+            continue;
+          }
+          const txt = (node.nodeValue || "").trim();
+          if (!txt) continue;
+          if (!isVisible(parent)) continue;
+          bodyChunks.push(txt);
+          totalLen += txt.length + 1;
+        }
+      }
+      const bodyText = bodyChunks.join(" ").slice(0, 4000);
+
       return {
         url: location.href,
         toasts,
         errorToasts,
         modals,
         confirmModalVisible,
+        editorVisible,
         bodyText,
         navigating: false,
       };
-    });
+    }, baselineAlerts);
   } catch (err) {
     const msg = String(err && err.message || err);
-    if (/Execution context was destroyed|Cannot find context|navigation|detached/i.test(msg)) {
+    if (/Execution context was destroyed|Cannot find context|navigat|detached/i.test(msg)) {
       let fallbackUrl = "";
       try {
         fallbackUrl = await page.url();
@@ -163,6 +208,7 @@ async function probeFanqiePageState() {
         errorToasts: [],
         modals: [],
         confirmModalVisible: false,
+        editorVisible: null,
         bodyText: "",
         navigating: true,
       };
@@ -171,51 +217,54 @@ async function probeFanqiePageState() {
   }
 }
 
-async function verifyFinalSubmission({ confirmClicked, collectedToasts, collectedErrorToasts, collectedModals }) {
+async function verifyFinalSubmission({ confirmClicked, baselineAlerts = [], preConfirmToasts = [] }) {
   if (!confirmClicked) {
     const msg = "未能找到或点击「提交确认」弹窗中的可用「确定」按钮";
     result.submitted = false;
     result.error = msg;
-    result.toasts = normalizeFeedbackTexts(collectedToasts);
+    result.toasts = normalizeFeedbackTexts(preConfirmToasts);
     warn(msg);
     await captureFailureScreenshot();
     await done("failed", []);
     return;
   }
 
-  // 立即高频轮询，避免错过 2~3 秒即消失的 Arco/Byte 限流或报错 Toast
+  // 立即高频轮询（使用独立 post_confirm 收集器，不混入已关闭的 pre_confirm 协议弹窗）
   const outcome = await pollPostSubmitVerification({
-    probe: () => probeFanqiePageState(),
+    probe: () => probeFanqiePageState({ baselineAlerts }),
     evaluate: (snap) =>
       evaluateFanqieSubmitSnapshot({
         ...snap,
         confirmClicked: true,
+        submitRequested: true,
         phase: "post_confirm",
       }),
     finalize: (ctx) =>
       finalizeFanqieSubmitTimeout({
         ...ctx,
         confirmClicked: true,
+        phase: "post_confirm",
       }),
     timeoutMs: SUBMIT_VERIFY_TIMEOUT_MS,
     intervalMs: 350,
     initialDelayMs: 150,
     navigatingDelayMs: 450,
     seed: {
-      toasts: collectedToasts,
-      errorToasts: collectedErrorToasts,
-      modals: collectedModals,
       lastSnapshot: {
         url: result.draft_url || "",
         toasts: [],
         errorToasts: [],
         modals: [],
         confirmModalVisible: false,
+        editorVisible: true,
         bodyText: "",
       },
     },
   });
 
+  if (preConfirmToasts.length) {
+    result.pre_confirm_toasts = normalizeFeedbackTexts(preConfirmToasts);
+  }
   result.toasts = outcome.toasts;
   result.after_submit = {
     url: outcome.url,
@@ -609,6 +658,9 @@ try {
 
   // 11. 点击「下一步」——提交前多停一会儿，像人最后核对
   await humanPause("review", "点下一步前最后核对");
+  // 快照点击「下一步」前的常驻浮层提示，避免把编辑页固有提示误当成提交报错
+  const baselineBeforeNext = await probeFanqiePageState();
+  const baselineAlerts = baselineBeforeNext.toasts || [];
   await beforeClick("下一步");
   await page.evaluate(() => {
     const b = document.querySelector('button[data-apm-action="core_chain_short_story_next_confirm"]') ||
@@ -633,7 +685,7 @@ try {
   let lastPreSnap = null;
 
   while (Date.now() < deadline) {
-    const preSnap = await probeFanqiePageState();
+    const preSnap = await probeFanqiePageState({ baselineAlerts });
     lastPreSnap = preSnap;
     if (preSnap.toasts.length) collectedToasts.push(...preSnap.toasts);
     if (preSnap.errorToasts.length) collectedErrorToasts.push(...preSnap.errorToasts);
@@ -646,6 +698,7 @@ try {
 
     const preVerdict = evaluateFanqieSubmitSnapshot({
       ...preSnap,
+      submitRequested: SUBMIT_REQUESTED,
       phase: "pre_confirm",
     });
 
@@ -667,7 +720,7 @@ try {
       break;
     }
 
-    if (preVerdict.state === "submitted") {
+    if (SUBMIT_REQUESTED && preVerdict.state === "submitted") {
       result.submitted = true;
       result.toasts = normalizeFeedbackTexts(collectedToasts);
       result.after_submit = {
@@ -684,10 +737,13 @@ try {
     const loopStatus = await page.evaluate((shouldSubmit) => {
       const isVisible = (el) => {
         if (!el) return false;
-        const style = window.getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
         const rect = el.getBoundingClientRect();
-        return rect.width > 0 && rect.height > 0;
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+        }
+        return true;
       };
       const clickOnce = (el) => {
         const opts = { bubbles: true, cancelable: true, view: window };
@@ -735,10 +791,13 @@ try {
       const confirmClick = await page.evaluate(() => {
         const isVisible = (el) => {
           if (!el) return false;
-          const style = window.getComputedStyle(el);
-          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
           const rect = el.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
+          if (rect.width <= 0 || rect.height <= 0) return false;
+          for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+            const style = window.getComputedStyle(cur);
+            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+          }
+          return true;
         };
         const modals = [...document.querySelectorAll('.arco-modal, .byte-modal, [role="dialog"]')].filter(isVisible);
         for (const m of modals) {
@@ -761,9 +820,8 @@ try {
       }
       await verifyFinalSubmission({
         confirmClicked: confirmClick.clicked,
-        collectedToasts,
-        collectedErrorToasts,
-        collectedModals,
+        baselineAlerts,
+        preConfirmToasts: collectedToasts,
       });
       break;
     }
@@ -789,10 +847,13 @@ try {
         await page.evaluate(() => {
           const isVisible = (el) => {
             if (!el) return false;
-            const style = window.getComputedStyle(el);
-            if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
             const rect = el.getBoundingClientRect();
-            return rect.width > 0 && rect.height > 0;
+            if (rect.width <= 0 || rect.height <= 0) return false;
+            for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+              const style = window.getComputedStyle(cur);
+              if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) return false;
+            }
+            return true;
           };
           const modals = [...document.querySelectorAll('.arco-modal, .byte-modal, [role="dialog"]')];
           const hasModal = modals.some(isVisible);
@@ -819,7 +880,7 @@ try {
   if (!finished) {
     let endSnap = lastPreSnap;
     try {
-      endSnap = await probeFanqiePageState();
+      endSnap = await probeFanqiePageState({ baselineAlerts });
       result.readback = await page.evaluate(() => ({
         title: document.querySelector('input[placeholder*="短故事"], textarea[placeholder*="短故事"]')?.value || "",
         body_len: (document.querySelector('div[contenteditable="true"]')?.innerText || "").length,
@@ -839,7 +900,8 @@ try {
         collectedToasts,
         collectedErrorToasts,
         collectedModals,
-        confirmClicked: true,
+        confirmClicked: false,
+        phase: "pre_confirm",
         timeoutMs: 60000,
       });
       result.submitted = timeoutVerdict.submitted;
@@ -865,16 +927,21 @@ try {
   }
 
 } catch (e) {
-  result.error = String(e && e.message || e);
-  console.log("[error]", result.error);
-  if (/control|inactive|unassigned|taken over/i.test(result.error) && !finished) {
-    result.status = "stopped_user_control";
-    await save();
-    console.log("STOP: 用户接管窗口或空间失效，脚本停止。");
-    process.exitCode = 5;
-  } else if (!finished) {
-    try { await done("failed", ["p1"]); } catch (e2) { result.status = "failed"; await save(); }
-    process.exitCode = 1;
+  const errMsg = String(e && e.message || e);
+  if (finished) {
+    console.log("[warn] post-finish cleanup error:", errMsg);
+  } else {
+    result.error = errMsg;
+    console.log("[error]", result.error);
+    if (/control|inactive|unassigned|taken over/i.test(result.error)) {
+      result.status = "stopped_user_control";
+      await save();
+      console.log("STOP: 用户接管窗口或空间失效，脚本停止。");
+      process.exitCode = 5;
+    } else {
+      try { await done("failed", ["p1"]); } catch (e2) { result.status = "failed"; await save(); }
+      process.exitCode = 1;
+    }
   }
 }
 await save();
