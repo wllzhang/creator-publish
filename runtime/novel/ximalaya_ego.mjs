@@ -83,22 +83,27 @@ async function probeXimalayaPageState({ baselineAlerts = [] } = {}) {
       ].join(", ");
       const errorClassRe = /error|warning|warn|danger|fail/i;
 
+      const isFloatingElement = (el) => {
+        for (let cur = el; cur && cur !== document.body && cur.nodeType === 1; cur = cur.parentElement) {
+          const pos = window.getComputedStyle(cur).position;
+          if (pos === "fixed" || (cur === el && pos === "absolute")) return true;
+        }
+        return false;
+      };
+
       const toasts = [];
       const errorToasts = [];
       const seenToasts = new Set();
       for (const el of document.querySelectorAll(toastSelector)) {
         if (!isVisible(el)) continue;
         if (el.closest(".ant-alert")) continue;
-        const isGenericRoleAlert =
-          el.getAttribute("role") === "alert" &&
-          !el.matches(".ant-message-notice, .ant-notification-notice") &&
-          !el.closest(".ant-message-notice, .ant-notification-notice, [class*='toast']");
-        if (isGenericRoleAlert) {
-          const pos = window.getComputedStyle(el).position;
-          if (pos !== "fixed" && pos !== "absolute") continue;
+        const isKnownFloatingContainer =
+          el.matches('.ant-message-notice, .ant-notification-notice, [class*="toast"]') ||
+          Boolean(el.closest('.ant-message-notice, .ant-notification-notice, [class*="toast"]'));
+        if (el.getAttribute("role") === "alert" && !isKnownFloatingContainer && !isFloatingElement(el)) {
+          continue;
         }
-        const inner =
-          el.querySelector(".ant-message-custom-content, .ant-notification-notice-message, .ant-notification-notice-description") || el;
+        const inner = el.querySelector(".ant-message-custom-content, .ant-notification-notice-content") || el;
         const txt = (inner.innerText || "").replace(/\s+/g, " ").trim();
         if (!txt || txt.length > 300 || seenToasts.has(txt) || ignored.has(txt)) continue;
         seenToasts.add(txt);
@@ -120,14 +125,15 @@ async function probeXimalayaPageState({ baselineAlerts = [] } = {}) {
         const txt = (m.innerText || "").replace(/\s+/g, " ").trim();
         if (!txt) continue;
         const btnLabels = [...m.querySelectorAll("button")]
-          .filter((b) => !b.disabled && isVisible(b))
+          .filter((b) => isVisible(b))
           .map((b) => (b.innerText || "").replace(/\s+/g, " ").trim())
           .filter(Boolean);
         modals.push(btnLabels.length ? `${txt.slice(0, 400)} [buttons: ${btnLabels.join(" | ")}]` : txt.slice(0, 400));
       }
 
-      const editorEl = document.querySelector('input[placeholder*="声音标题"], .ke-container');
-      const editorVisible = isVisible(editorEl);
+      const editorVisible = [
+        ...document.querySelectorAll('input[placeholder*="声音标题"], .ke-container, button.confirm-publish'),
+      ].some(isVisible);
       const bodyChunks = [];
       if (document.body) {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -392,7 +398,10 @@ try {
       } catch (e) { /* ignore */ }
       if (!clicked) {
         try {
-          await page.click('css=button.ant-btn-primary:has-text("确认发布")', { force: true, timeout: 5000 });
+          await page.click(
+            'css=button.ant-btn-primary:not([disabled]):not(.ant-btn-disabled):has-text("确认发布")',
+            { force: true, timeout: 5000 },
+          );
           clicked = true;
         } catch (e) {
           warn("点击确认发布异常：" + String(e.message || e).slice(0, 80));

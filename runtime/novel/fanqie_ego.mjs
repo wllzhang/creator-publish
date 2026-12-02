@@ -108,25 +108,42 @@ async function probeFanqiePageState({ baselineAlerts = [] } = {}) {
       ].join(", ");
       const errorClassRe = /error|warning|warn|danger|fail/i;
 
+      const isFloatingElement = (el) => {
+        for (let cur = el; cur && cur !== document.body && cur.nodeType === 1; cur = cur.parentElement) {
+          const pos = window.getComputedStyle(cur).position;
+          if (pos === "fixed" || (cur === el && pos === "absolute")) return true;
+        }
+        return false;
+      };
+
       const toasts = [];
       const errorToasts = [];
       const seenToasts = new Set();
       for (const el of document.querySelectorAll(toastSelector)) {
         if (!isVisible(el)) continue;
         if (el.closest(".arco-alert, .byte-alert")) continue;
-        const isGenericRoleAlert =
-          el.getAttribute("role") === "alert" &&
-          !el.matches(".arco-message, .byte-message, .arco-notification, .byte-notification") &&
-          !el.closest(".arco-message, .byte-message, .arco-notification, .byte-notification, [class*='toast']");
-        if (isGenericRoleAlert) {
-          const pos = window.getComputedStyle(el).position;
-          if (pos !== "fixed" && pos !== "absolute") continue;
+        const isKnownFloatingContainer =
+          el.matches('.arco-message, .byte-message, .arco-notification, .byte-notification, [class*="message-notice"], [class*="toast"]') ||
+          Boolean(
+            el.closest('.arco-message, .byte-message, .arco-notification, .byte-notification, [class*="message-notice"], [class*="toast"]'),
+          );
+        if (el.getAttribute("role") === "alert" && !isKnownFloatingContainer && !isFloatingElement(el)) {
+          continue;
         }
-        const inner =
-          el.querySelector(
-            ".arco-message-content, .byte-message-content, .arco-notification-content, .byte-notification-content",
-          ) || el;
-        const txt = (inner.innerText || "").replace(/\s+/g, " ").trim();
+        let txt = "";
+        if (el.matches(".arco-notification, .byte-notification")) {
+          const right = el.querySelector(".arco-notification-right, .byte-notification-right");
+          if (right) {
+            txt = (right.innerText || "").replace(/\s+/g, " ").trim();
+          } else {
+            const titleTxt = (el.querySelector(".arco-notification-title, .byte-notification-title")?.innerText || "").trim();
+            const contentTxt = (el.querySelector(".arco-notification-content, .byte-notification-content")?.innerText || "").trim();
+            txt = [titleTxt, contentTxt].filter(Boolean).join(" ").replace(/\s+/g, " ").trim() || (el.innerText || "").replace(/\s+/g, " ").trim();
+          }
+        } else {
+          const inner = el.querySelector(".arco-message-content, .byte-message-content") || el;
+          txt = (inner.innerText || "").replace(/\s+/g, " ").trim();
+        }
         if (!txt || txt.length > 300 || seenToasts.has(txt) || ignored.has(txt)) continue;
         seenToasts.add(txt);
         toasts.push(txt);
@@ -147,9 +164,9 @@ async function probeFanqiePageState({ baselineAlerts = [] } = {}) {
         if (!isVisible(m)) continue;
         const txt = (m.innerText || "").replace(/\s+/g, " ").trim();
         if (!txt) continue;
-        // 显式保留弹窗底部按钮文案，避免超长协议文本截断后丢失「我已阅读并同意 / 继续发布」标识
+        // 显式保留所有可见底部按钮文案（含倒计时禁用态「我已阅读并同意(Ns)」），避免截断丢失
         const btnLabels = [...m.querySelectorAll("button")]
-          .filter((b) => !b.disabled && isVisible(b))
+          .filter((b) => isVisible(b))
           .map((b) => (b.innerText || "").replace(/\s+/g, " ").trim())
           .filter(Boolean);
         const summary = btnLabels.length
@@ -160,8 +177,7 @@ async function probeFanqiePageState({ baselineAlerts = [] } = {}) {
       }
 
       // 采集非编辑区的可见页面文案，避免把小说正文/标题里的「发布成功」等词误判为平台回执
-      const editorEl = document.querySelector('div[contenteditable="true"], .ProseMirror');
-      const editorVisible = isVisible(editorEl);
+      const editorVisible = [...document.querySelectorAll('[contenteditable="true"], .ProseMirror')].some(isVisible);
       const bodyChunks = [];
       if (document.body) {
         const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
@@ -869,10 +885,35 @@ try {
           }
         });
       }
-      await humanPause("short", "弹窗轮询等待");
+      // 等待期间分段探针，保持拟人点击间隔的同时不错过 2~3 秒即消失的报错/限流 Toast
+      const waitMs = randInt(900, 2400);
+      const waitUntil = Math.min(deadline, Date.now() + waitMs);
+      while (Date.now() < waitUntil) {
+        await sleep(Math.min(450, Math.max(50, waitUntil - Date.now())));
+        const midSnap = await probeFanqiePageState({ baselineAlerts });
+        lastPreSnap = midSnap;
+        if (midSnap.toasts.length) collectedToasts.push(...midSnap.toasts);
+        if (midSnap.errorToasts.length) collectedErrorToasts.push(...midSnap.errorToasts);
+        if (midSnap.modals.length) collectedModals.push(...midSnap.modals);
+        if (!midSnap.navigating && (midSnap.toasts.length || midSnap.errorToasts.length || midSnap.modals.length)) {
+          break;
+        }
+      }
     } else {
-      // 点了某个中间按钮后，再随机停一下再继续
-      await humanPause(Math.random() < 0.35 ? "mid" : "short", "弹窗推进间隔");
+      // 点了某个中间按钮后，分段探针等待，避免错过短暂弹窗/Toast
+      const waitMs = Math.random() < 0.35 ? randInt(1800, 3600) : randInt(900, 2000);
+      const waitUntil = Math.min(deadline, Date.now() + waitMs);
+      while (Date.now() < waitUntil) {
+        await sleep(Math.min(450, Math.max(50, waitUntil - Date.now())));
+        const midSnap = await probeFanqiePageState({ baselineAlerts });
+        lastPreSnap = midSnap;
+        if (midSnap.toasts.length) collectedToasts.push(...midSnap.toasts);
+        if (midSnap.errorToasts.length) collectedErrorToasts.push(...midSnap.errorToasts);
+        if (midSnap.modals.length) collectedModals.push(...midSnap.modals);
+        if (!midSnap.navigating && (midSnap.toasts.length || midSnap.errorToasts.length)) {
+          break;
+        }
+      }
     }
   }
 

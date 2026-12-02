@@ -522,3 +522,96 @@ test('ximalaya post-submit verification fails closed on unclicked/error/rate-lim
   assert.equal(redirectOk.state, 'submitted');
   assert.equal(redirectOk.reason, 'redirected_from_upload');
 });
+
+test('Wave 2 review regressions: negated success phrases, utility/draft URL boundaries, countdown modals, and field-limit vs rate-limit bucketing', () => {
+  const editorUrl = 'https://fanqienovel.com/main/writer/publish-short/7714642053920997950';
+  const uploadUrl = 'https://www.ximalaya.com/reform-upload/page/webCenter/upload?albumId=12345';
+
+  // P0 #1: Countdown-disabled agreement button "我已阅读并同意 (5s)" still exempts pre-confirm modal
+  const countdownAgreement = evaluateFanqieSubmitSnapshot({
+    url: editorUrl,
+    modals: ['原创声明：严禁违规抄袭、涉黄、单日发布限制5篇 [buttons: 取消 | 我已阅读并同意 (5s)]'],
+    phase: 'pre_confirm',
+  });
+  assert.equal(countdownAgreement.state, 'pending');
+
+  // P1 #2: Negated / conditional error messages containing "发布成功" MUST return failed, NOT submitted
+  for (const negated of [
+    '未发布成功，请重试',
+    '内容包含违规词，无法发布成功',
+    '请先完成实名认证，认证后即可发布成功',
+    '未通过审核，未能投稿成功',
+  ]) {
+    const fv = evaluateFanqieSubmitSnapshot({
+      url: editorUrl,
+      toasts: [negated],
+      errorToasts: [negated],
+      confirmClicked: true,
+      phase: 'post_confirm',
+    });
+    assert.equal(fv.state, 'failed', `Fanqie must fail closed for: ${negated}`);
+
+    const xv = evaluateXimalayaSubmitSnapshot({
+      url: uploadUrl,
+      toasts: [negated],
+      errorToasts: [negated],
+      submitClicked: true,
+    });
+    assert.equal(xv.state, 'failed', `Ximalaya must fail closed for: ${negated}`);
+  }
+
+  // P1 #3A: Fanqie utility /main/writer/* pages & sidebar "作品管理" MUST NOT confirm submitted
+  for (const utilityUrl of [
+    'https://fanqienovel.com/main/writer/home',
+    'https://fanqienovel.com/main/writer/workbench',
+    'https://fanqienovel.com/main/writer/real-name',
+    'https://fanqienovel.com/main/writer/account',
+    'https://fanqienovel.com/main/writer/violation',
+  ]) {
+    assert.equal(isFanqieLeftEditorToWriterUrl(utilityUrl), false, `must exclude utility route: ${utilityUrl}`);
+    const v = evaluateFanqieSubmitSnapshot({
+      url: utilityUrl,
+      bodyText: '作品管理 审核中',
+      confirmClicked: true,
+      phase: 'post_confirm',
+    });
+    assert.equal(v.state, 'pending', `must not report submitted on ${utilityUrl}`);
+  }
+  const sidebarOnly = evaluateFanqieSubmitSnapshot({
+    url: 'https://fanqienovel.com/main/writer/short-story',
+    bodyText: '作品管理 草稿箱',
+    confirmClicked: true,
+    phase: 'post_confirm',
+  });
+  assert.equal(sidebarOnly.state, 'pending');
+
+  // P1 #3B: Ximalaya draft/upload/utility URL boundaries + uploadSuccess & studio album support
+  for (const nonSuccess of [
+    'https://www.ximalaya.com/sound/draft-box',
+    'https://studio.ximalaya.com/drafts',
+    'https://studio.ximalaya.com/realname',
+    'https://www.ximalaya.com/sound-upload',
+  ]) {
+    assert.equal(isXimalayaSuccessUrl(nonSuccess), false, `must not treat as Ximalaya success URL: ${nonSuccess}`);
+  }
+  for (const successUrl of [
+    'https://www.ximalaya.com/reform-upload/page/webCenter/uploadSuccess?albumId=12345',
+    'https://www.ximalaya.com/reform-upload/page/webCenter/album?albumId=12345',
+    'https://studio.ximalaya.com/albums/12345',
+  ]) {
+    assert.equal(isXimalayaUploadUrl(successUrl), false, `must not treat as Ximalaya upload URL: ${successUrl}`);
+    assert.equal(isXimalayaSuccessUrl(successUrl), true, `expected Ximalaya success URL: ${successUrl}`);
+  }
+
+  // P2 #8: Field/file validation limit errors bucket as failed, NOT rate_limited
+  for (const fieldErr of ['标题字数超过上限', '封面图片大小超出限制', '请勾选原创发布协议']) {
+    const v = evaluateFanqieSubmitSnapshot({
+      url: editorUrl,
+      toasts: [fieldErr],
+      errorToasts: [fieldErr],
+      confirmClicked: true,
+      phase: 'post_confirm',
+    });
+    assert.equal(v.state, 'failed', `expected failed (not rate_limited) for: ${fieldErr}`);
+  }
+});

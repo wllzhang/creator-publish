@@ -15,16 +15,29 @@ const BENIGN_FANQIE_TOAST_RE =
   /^(?:(?:草稿)?(?:自动)?保存成功|草稿已(?:自动)?保存|已(?:自动)?保存(?:草稿|至草稿箱?)?|存草稿成功|已存(?:至)?草稿箱?|封面上传成功|上传成功|操作成功)[！!。.,，\s]*$/;
 
 const RATE_LIMIT_RE =
-  /(?:单日|今日|每日|每天|当日|当天|本日|本周|每月|发布|提交|投稿).{0,12}(?:上限|限额|限制|最多|已满|超限)|(?:达到|已达|超过|超出).{0,10}(?:上限|限额|限制|次数)|最多(?:发布|提交|发表)\s*\d+|限流|超限|频率(?:过快|过高)|操作(?:过于)?频繁|提交(?:过于)?频繁|请?(?:明日|明天|次日)(?:再试|重试)|请稍后(?:再试|重试)|rate[\s_-]?limit|daily[\s_-]?limit|quota\s*exceeded|too\s*many\s*(?:requests|submissions|posts)/i;
+  /(?:单日|今日|每日|每天|当日|当天|本日|本周|每月|发布|提交|投稿).{0,12}(?:上限|限额|限制|最多|已满|超限)|(?<!(?:字数|字符|长度|大小|体积|尺寸|文件|图片|封面|标题|正文).{0,6})(?:达到|已达|超过|超出).{0,10}(?:上限|限额|限制|次数)|最多(?:发布|提交|发表)\s*\d+|限流|频率(?:过快|过高)|操作(?:过于)?频繁|提交(?:过于)?频繁|请?(?:明日|明天|次日)(?:再试|重试)|请稍后(?:再试|重试)|rate[\s_-]?limit|daily[\s_-]?limit|quota\s*exceeded|too\s*many\s*(?:requests|submissions|posts)/i;
+
+const FIELD_LIMIT_VALIDATION_RE =
+  /(?:字数|字符|长度|大小|体积|尺寸|文件|图片|封面|标题|正文).{0,8}(?:上限|限额|限制|超限|超出|超过|不足|不够)/;
 
 const FANQIE_ERROR_FEEDBACK_RE =
-  /(?:发布|提交|投稿|校验|检测|审核|请求|保存|操作)失败|未通过(?:审核|检测)?|审核不通过|存在(?:违规|敏感|风险)|包含(?:违规|敏感)|敏感词|违规|涉黄|涉政|抄袭|查重|字数(?:不足|不够|过少|超限|超过)|不能(?:少于|超过|发布|提交)|不可(?:发布|提交)|无法(?:发布|提交)|禁止(?:发布|提交)|无(?:发布|操作)?权限|暂无权限|账号(?:异常|受限|封禁)|实名认证|系统(?:繁忙|异常|错误)|服务(?:繁忙|异常|错误)|网络(?:异常|错误)|参数错误|请先(?:填写|选择|上传|勾选|完成|绑定|认证)|请完善|不能为空|必填/i;
+  /(?:发布|提交|投稿|校验|检测|审核|请求|保存|操作)失败|未通过(?:审核|检测)?|审核不通过|存在(?:违规|敏感|风险)|包含(?:违规|敏感)|敏感词|违规|涉黄|涉政|抄袭|查重|字数(?:不足|不够|过少|超限|超过|上限)|不能(?:少于|超过|发布|提交)|不可(?:发布|提交)|无法(?:发布|提交)|禁止(?:发布|提交)|无(?:发布|操作)?权限|暂无权限|账号(?:异常|受限|封禁)|实名认证|系统(?:繁忙|异常|错误)|服务(?:繁忙|异常|错误)|网络(?:异常|错误)|参数错误|请先(?:填写|选择|上传|勾选|完成|绑定|认证|同意)|请勾选|请填写|请选择|请完善|请修改|请重试|不能为空|必填/i;
+
+const NEGATED_OR_BLOCKED_PUBLISH_RE =
+  /(?:发布|提交|投稿|审核|校验|检测|保存|操作)失败|未通过|审核不通过|无法(?:发布|提交|投稿)|不可(?:发布|提交|投稿)|不能(?:发布|提交|投稿)|未(?:能)?(?:发布|提交|投稿)成功|没有(?:发布|提交)成功|请先(?:填写|选择|上传|勾选|完成|绑定|认证|同意)|请修改|请重试|包含(?:违规|敏感)|存在(?:违规|敏感|风险)/;
 
 const FANQIE_STRONG_SUCCESS_RE =
-  /(?:作品|短故事|短篇|文章|内容)?(?:发布成功|提交审核成功|投稿成功)|已提交审核|作品已提交(?:审核)?/;
+  /(?<!(?:未|未能|没有|没|尚未|无法|不可|不能|不|非|即可|以便|保证|确保))(?:(?:作品|短故事|短篇|文章|内容)?(?:发布成功|提交审核成功|投稿成功)|已提交审核|作品已提交(?:审核)?)/;
 
-const FANQIE_SUBMIT_OK_TOAST_RE = /(?:^|[^\u4e00-\u9fa5A-Za-z0-9])提交成功(?:[！!。.,，]|$)/;
+const FANQIE_SUBMIT_OK_TOAST_RE =
+  /(?<!(?:未|未能|没有|没|尚未|无法|不可|不能|不|非|即可|以便|保证|确保))(?:^|[^\u4e00-\u9fa5A-Za-z0-9])提交成功(?:[！!。.,，]|$)/;
 const FANQIE_NON_PUBLISH_SUCCESS_CONTEXT_RE = /草稿|保存|上传|封面|反馈|举报/;
+
+function isRateLimitText(text) {
+  const s = String(text || '');
+  if (!s || FIELD_LIMIT_VALIDATION_RE.test(s)) return false;
+  return RATE_LIMIT_RE.test(s);
+}
 
 /**
  * Normalize and deduplicate UI feedback text arrays (toasts, alerts, modals).
@@ -95,13 +108,18 @@ export function isFanqieManageUrl(rawUrl) {
   }
 }
 
+const FANQIE_NON_PUBLISH_WRITER_PATH_RE =
+  /^\/main\/writer\/(?:home|workbench|account|real[-_]?name|auth|cert|verify|setting|settings|message|messages|notice|violation|punish|create|apply|contract|income|data|stats)(?:\/|$)/i;
+
 export function isFanqieLeftEditorToWriterUrl(rawUrl) {
   const s = String(rawUrl || '').trim();
   if (!s || isFanqieLoginUrl(s) || isFanqieDraftOrEditorUrl(s)) return false;
   try {
     const u = new URL(s);
     if (!/(^|\.)fanqienovel\.com$/i.test(u.hostname)) return false;
-    return /^\/main\/writer\//i.test(u.pathname);
+    if (!/^\/main\/writer\//i.test(u.pathname)) return false;
+    if (FANQIE_NON_PUBLISH_WRITER_PATH_RE.test(u.pathname)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -109,7 +127,7 @@ export function isFanqieLeftEditorToWriterUrl(rawUrl) {
 
 function isFanqieSuccessText(text, { allowGenericSubmitOk = false } = {}) {
   const s = String(text || '').trim();
-  if (!s || BENIGN_FANQIE_TOAST_RE.test(s)) return false;
+  if (!s || BENIGN_FANQIE_TOAST_RE.test(s) || NEGATED_OR_BLOCKED_PUBLISH_RE.test(s)) return false;
   if (FANQIE_STRONG_SUCCESS_RE.test(s)) return true;
   if (
     allowGenericSubmitOk &&
@@ -147,14 +165,14 @@ export function classifyFanqieFeedback({
 
   // 1. Rate-limit / daily quota check (highest priority across toasts and non-progression modals)
   for (const t of [...nonBenignErrorToasts, ...nonBenignToasts]) {
-    if (RATE_LIMIT_RE.test(t)) {
+    if (isRateLimitText(t)) {
       return { kind: 'rate_limited', message: t, source: 'toast' };
     }
   }
   for (const m of normModals) {
     // Skip pre-confirm agreement / check progression modals whose policy prose may mention daily limits
     if (phase === 'pre_confirm' && FANQIE_PROGRESSION_MODAL_RE.test(m)) continue;
-    if (RATE_LIMIT_RE.test(m)) {
+    if (isRateLimitText(m)) {
       return { kind: 'rate_limited', message: m.slice(0, 240), source: 'modal' };
     }
   }
@@ -298,9 +316,10 @@ export function evaluateFanqieSubmitSnapshot(snapshot = {}) {
 
   const cleanBody = sanitizeFanqieBodyText(bodyText);
   if (
+    phase === 'post_confirm' &&
     isFanqieLeftEditorToWriterUrl(url) &&
     !confirmModalVisible &&
-    /(?:已发布|审核中|发布成功|作品管理)/.test(cleanBody)
+    /(?:已发布|审核中|发布成功)/.test(cleanBody)
   ) {
     return {
       state: 'submitted',
@@ -602,9 +621,10 @@ const XIMALAYA_ERROR_FEEDBACK_RE =
   /(?:发布|提交|审核|校验|上传|请求|保存|操作)失败|未通过(?:审核|检测)?|审核不通过|违规|敏感词|侵权|抄袭|重复|不可(?:发布|提交)|无法(?:发布|提交)|禁止(?:发布|提交)|无(?:发布|操作)?权限|暂无权限|账号(?:异常|受限|封禁)|实名认证|系统(?:繁忙|异常|错误)|服务(?:繁忙|异常|错误)|网络(?:异常|错误)|参数错误|请先(?:填写|选择|上传|勾选|完成|同意)|请勾选|请填写|请选择|不能为空|必填|知识产权承诺/i;
 
 const XIMALAYA_STRONG_SUCCESS_RE =
-  /(?:声音|音频|单集|作品)?(?:发布成功|提交审核成功|投稿成功)|已提交审核|作品已提交(?:审核)?/;
+  /(?<!(?:未|未能|没有|没|尚未|无法|不可|不能|不|非|即可|以便|保证|确保))(?:(?:声音|音频|单集|作品)?(?:发布成功|提交审核成功|投稿成功)|已提交审核|作品已提交(?:审核)?)/;
 
-const XIMALAYA_SUBMIT_OK_TOAST_RE = /(?:^|[^\u4e00-\u9fa5A-Za-z0-9])提交成功(?:[！!。.,，]|$)/;
+const XIMALAYA_SUBMIT_OK_TOAST_RE =
+  /(?<!(?:未|未能|没有|没|尚未|无法|不可|不能|不|非|即可|以便|保证|确保))(?:^|[^\u4e00-\u9fa5A-Za-z0-9])提交成功(?:[！!。.,，]|$)/;
 const XIMALAYA_NON_PUBLISH_SUCCESS_CONTEXT_RE = /草稿|保存|上传|封面|字幕|反馈|举报/;
 
 export function isXimalayaLoginUrl(rawUrl) {
@@ -624,9 +644,24 @@ export function isXimalayaUploadUrl(rawUrl) {
   try {
     const u = new URL(s);
     if (!/(^|\.)ximalaya\.com$/i.test(u.hostname)) return false;
-    return /\/reform-upload\/page\/webCenter\/upload(?:\/|$)|\/upload(?:\/|$)|\/draft(?:\/|$)/i.test(u.pathname);
+    for (const key of ['tab', 'status', 'type']) {
+      const val = u.searchParams.get(key);
+      if (val && /^draft/i.test(val.trim())) return true;
+    }
+    if (/\/(?:[a-z0-9_-]*[-_])?draft(?:[-_a-z0-9]*)?(?:\/|$)/i.test(u.pathname)) {
+      return true;
+    }
+    if (/\/reform-upload\/page\/webCenter\/upload(?:\/|$)/i.test(u.pathname)) {
+      return true;
+    }
+    if (/\/(?:sound|audio|track|episode)[-_]?upload(?:\/|$)|\/upload(?![-_]?success)(?:[-_](?:sound|audio|track|file|form|page))?(?:\/|$)/i.test(u.pathname)) {
+      return true;
+    }
+    return false;
   } catch {
-    return /webCenter\/upload|\/upload(?:\/|\?|$)|\/draft(?:\/|\?|$)/i.test(s);
+    return /webCenter\/upload(?:\/|\?|$)|\/(?:[a-z0-9_-]*[-_])?draft(?:[-_a-z0-9]*)?(?:\/|\?|$)|[?&](?:tab|status|type)=draft/i.test(
+      s,
+    );
   }
 }
 
@@ -636,12 +671,12 @@ export function isXimalayaSuccessUrl(rawUrl) {
   try {
     const u = new URL(s);
     if (!/(^|\.)ximalaya\.com$/i.test(u.hostname)) return false;
-    for (const key of ['tab', 'status', 'type']) {
-      const val = u.searchParams.get(key);
-      if (val && /^draft/i.test(val.trim())) return false;
+    const p = u.pathname;
+    if (/^studio\.ximalaya\.com$/i.test(u.hostname)) {
+      return /^\/(?:albums?|sounds?|tracks?|manage|success|publish[-_]?success)(?:\/|$)/i.test(p);
     }
-    return /\/(?:webCenter\/(?:album|sound|track|manage|success)|studio|my\/album|sound|track|manage|success)/i.test(
-      u.pathname,
+    return /\/(?:webCenter\/(?:album|albums|sound|sounds|track|tracks|manage|success|upload[-_]?success)|my\/albums?|albums?|sounds?|tracks?|manage|publish[-_]?success|upload[-_]?success)(?:\/|$)/i.test(
+      p,
     );
   } catch {
     return false;
@@ -650,7 +685,7 @@ export function isXimalayaSuccessUrl(rawUrl) {
 
 function isXimalayaSuccessText(text, { allowGenericSubmitOk = false } = {}) {
   const s = String(text || '').trim();
-  if (!s || BENIGN_XIMALAYA_TOAST_RE.test(s)) return false;
+  if (!s || BENIGN_XIMALAYA_TOAST_RE.test(s) || NEGATED_OR_BLOCKED_PUBLISH_RE.test(s)) return false;
   if (XIMALAYA_STRONG_SUCCESS_RE.test(s)) return true;
   if (
     allowGenericSubmitOk &&
@@ -679,12 +714,12 @@ export function classifyXimalayaFeedback({
   const nonBenignErrorToasts = normErrorToasts.filter((t) => !BENIGN_XIMALAYA_TOAST_RE.test(t));
 
   for (const t of [...nonBenignErrorToasts, ...nonBenignToasts]) {
-    if (RATE_LIMIT_RE.test(t)) {
+    if (isRateLimitText(t)) {
       return { kind: 'rate_limited', message: t, source: 'toast' };
     }
   }
   for (const m of normModals) {
-    if (RATE_LIMIT_RE.test(m)) {
+    if (isRateLimitText(m)) {
       return { kind: 'rate_limited', message: m.slice(0, 240), source: 'modal' };
     }
   }
