@@ -3,12 +3,21 @@
 // 不替用户登录：未登录就停下并写入结果文件。用户接管窗口时停止，不重试。
 // 通常由 `node runtime/novel/ximalaya_publish.mjs` 写好配置后调用。
 
+import {
+  evaluateXimalayaSubmitSnapshot,
+  finalizeXimalayaSubmitTimeout,
+  pollPostSubmitVerification,
+  resolveNovelSubmitExitCode,
+} from "../lib/submit_verify.mjs";
+
 const fs = await import("node:fs/promises");
 const pathMod = await import("node:path");
 const osMod = await import("node:os");
 const CONFIG_PATH = process.env.CREATOR_PUBLISH_RUN || pathMod.join(osMod.tmpdir(), "creator-publish-ximalaya-run.json");
 const cfg = JSON.parse(await fs.readFile(CONFIG_PATH, "utf8"));
 const RESULT_PATH = cfg.result_file || process.env.CREATOR_PUBLISH_RESULT || pathMod.join(osMod.tmpdir(), "creator-publish-ximalaya-result.json");
+const SUBMIT_REQUESTED = cfg.submit === true;
+const SUBMIT_VERIFY_TIMEOUT_MS = Math.max(5000, Number(cfg.submit_verify_timeout_ms) || 20000);
 
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -37,6 +46,138 @@ async function done(status, keep) {
   await save();
   finished = true;
   await task.finish({ keep: keep || [] });
+}
+
+async function captureAfterSubmitScreenshot() {
+  try {
+    const shot = pathMod.join(osMod.tmpdir(), "creator-publish-ximalaya-submit-state.png");
+    await page.screenshot({ path: shot });
+    result.after_submit_screenshot = shot;
+  } catch (e) {
+    warn("提交后状态截图失败（不影响判定）：" + String(e && e.message || e).slice(0, 80));
+  }
+}
+
+async function probeXimalayaPageState({ baselineAlerts = [] } = {}) {
+  try {
+    return await page.evaluate((ignoredAlerts) => {
+      const ignored = new Set(Array.isArray(ignoredAlerts) ? ignoredAlerts : []);
+      const isVisible = (el) => {
+        if (!el) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          const style = window.getComputedStyle(cur);
+          if (style.display === "none" || style.visibility === "hidden" || Number(style.opacity) === 0) {
+            return false;
+          }
+        }
+        return true;
+      };
+
+      const toastSelector = [
+        ".ant-message-notice",
+        ".ant-notification-notice",
+        '[class*="toast"]',
+        '[role="alert"]',
+      ].join(", ");
+      const errorClassRe = /error|warning|warn|danger|fail/i;
+
+      const toasts = [];
+      const errorToasts = [];
+      const seenToasts = new Set();
+      for (const el of document.querySelectorAll(toastSelector)) {
+        if (!isVisible(el)) continue;
+        if (el.closest(".ant-alert")) continue;
+        const isGenericRoleAlert =
+          el.getAttribute("role") === "alert" &&
+          !el.matches(".ant-message-notice, .ant-notification-notice") &&
+          !el.closest(".ant-message-notice, .ant-notification-notice, [class*='toast']");
+        if (isGenericRoleAlert) {
+          const pos = window.getComputedStyle(el).position;
+          if (pos !== "fixed" && pos !== "absolute") continue;
+        }
+        const inner =
+          el.querySelector(".ant-message-custom-content, .ant-notification-notice-message, .ant-notification-notice-description") || el;
+        const txt = (inner.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 300 || seenToasts.has(txt) || ignored.has(txt)) continue;
+        seenToasts.add(txt);
+        toasts.push(txt);
+        const cls = `${el.className || ""} ${inner.className || ""} ${el.parentElement?.className || ""}`;
+        const hasErrIcon = Boolean(
+          el.querySelector(
+            '.ant-message-error, .ant-message-warning, [class*="icon-close-circle"], [class*="icon-exclamation"], [class*="error"], [class*="warning"]',
+          ),
+        );
+        if (errorClassRe.test(cls) || hasErrIcon) {
+          errorToasts.push(txt);
+        }
+      }
+
+      const modals = [];
+      for (const m of document.querySelectorAll('.ant-modal, [role="dialog"]')) {
+        if (!isVisible(m)) continue;
+        const txt = (m.innerText || "").replace(/\s+/g, " ").trim();
+        if (!txt) continue;
+        const btnLabels = [...m.querySelectorAll("button")]
+          .filter((b) => !b.disabled && isVisible(b))
+          .map((b) => (b.innerText || "").replace(/\s+/g, " ").trim())
+          .filter(Boolean);
+        modals.push(btnLabels.length ? `${txt.slice(0, 400)} [buttons: ${btnLabels.join(" | ")}]` : txt.slice(0, 400));
+      }
+
+      const editorEl = document.querySelector('input[placeholder*="声音标题"], .ke-container');
+      const editorVisible = isVisible(editorEl);
+      const bodyChunks = [];
+      if (document.body) {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        let node;
+        let totalLen = 0;
+        while ((node = walker.nextNode()) && totalLen < 4000) {
+          const parent = node.parentElement;
+          if (!parent) continue;
+          if (parent.closest('input, textarea, iframe, .ke-container, [contenteditable="true"], script, style, noscript')) {
+            continue;
+          }
+          const txt = (node.nodeValue || "").trim();
+          if (!txt) continue;
+          if (!isVisible(parent)) continue;
+          bodyChunks.push(txt);
+          totalLen += txt.length + 1;
+        }
+      }
+
+      return {
+        url: location.href,
+        toasts,
+        errorToasts,
+        modals,
+        editorVisible,
+        bodyText: bodyChunks.join(" ").slice(0, 4000),
+        navigating: false,
+      };
+    }, baselineAlerts);
+  } catch (err) {
+    const msg = String(err && err.message || err);
+    if (/Execution context was destroyed|Cannot find context|navigat|detached/i.test(msg)) {
+      let fallbackUrl = "";
+      try {
+        fallbackUrl = await page.url();
+      } catch {
+        /* ignore */
+      }
+      return {
+        url: fallbackUrl,
+        toasts: [],
+        errorToasts: [],
+        modals: [],
+        editorVisible: null,
+        bodyText: "",
+        navigating: true,
+      };
+    }
+    throw err;
+  }
 }
 
 try {
@@ -235,12 +376,16 @@ try {
       warn("截图失败（不影响发布）：" + String(e.message || e).slice(0, 80));
     }
 
-    if (cfg.submit) {
+    if (SUBMIT_REQUESTED) {
       if (!(result.readback.intro_len > 0)) throw new Error("简介回读为空，拒绝提交");
+      const baselineSnap = await probeXimalayaPageState();
+      const baselineAlerts = baselineSnap.toasts || [];
       let clicked = false;
       try {
         clicked = await page.evaluate(() => {
-          const b = [...document.querySelectorAll("button")].find((x) => /确认发布/.test(x.innerText) && x.className.includes("confirm-publish"));
+          const b = [...document.querySelectorAll("button")].find(
+            (x) => !x.disabled && /确认发布/.test(x.innerText) && x.className.includes("confirm-publish"),
+          );
           if (b) { b.scrollIntoView({ block: "center" }); b.click(); return true; }
           return false;
         });
@@ -248,32 +393,89 @@ try {
       if (!clicked) {
         try {
           await page.click('css=button.ant-btn-primary:has-text("确认发布")', { force: true, timeout: 5000 });
+          clicked = true;
         } catch (e) {
           warn("点击确认发布异常：" + String(e.message || e).slice(0, 80));
         }
       }
-      step("已点击确认发布");
-      await sleep(6000);
-      result.submitted = true;
-      result.after_submit = await page.evaluate(() => ({ url: location.href, text: document.body.innerText.slice(0, 300) }));
-      await done("submitted", []);
+      if (!clicked) {
+        const msg = "未能找到或点击喜马拉雅「确认发布」按钮";
+        result.submitted = false;
+        result.error = msg;
+        warn(msg);
+        await captureAfterSubmitScreenshot();
+        await done("failed", []);
+      } else {
+        step("已点击确认发布，开始校验跳转与平台提示");
+        const outcome = await pollPostSubmitVerification({
+          probe: () => probeXimalayaPageState({ baselineAlerts }),
+          evaluate: (snap) => evaluateXimalayaSubmitSnapshot({ ...snap, submitClicked: true }),
+          finalize: (ctx) => finalizeXimalayaSubmitTimeout({ ...ctx, submitClicked: true }),
+          timeoutMs: SUBMIT_VERIFY_TIMEOUT_MS,
+          intervalMs: 350,
+          initialDelayMs: 150,
+          navigatingDelayMs: 450,
+          seed: {
+            lastSnapshot: {
+              url: baselineSnap.url || state.url || "",
+              toasts: [],
+              errorToasts: [],
+              modals: [],
+              editorVisible: true,
+              bodyText: "",
+            },
+          },
+        });
+        result.toasts = outcome.toasts;
+        result.after_submit = {
+          url: outcome.url,
+          reason: outcome.reason,
+          message: outcome.message || outcome.error || "",
+          toasts: outcome.toasts,
+          errorToasts: outcome.errorToasts,
+          modals: outcome.modals,
+        };
+        if (outcome.submitted) {
+          result.submitted = true;
+          step(`喜马拉雅提交成功（已校验跳转/回执: ${outcome.reason}）: ${outcome.message || outcome.url}`);
+          await done("submitted", []);
+        } else {
+          result.submitted = false;
+          result.error = outcome.error || "喜马拉雅提交未确认";
+          warn(`提交未通过核验（${outcome.status}）: ${result.error}`);
+          await captureAfterSubmitScreenshot();
+          await done(outcome.status, []);
+        }
+      }
     } else {
       step("已停在「确认发布」之前；页面留给用户检查后手动点击（或用 --submit 重跑）");
       await done("ready_for_review", ["p1"]);
     }
   }
 } catch (e) {
-  result.error = String(e && e.message || e);
-  console.log("[error]", result.error);
-  if (/control|inactive|unassigned|taken over/i.test(result.error) && !finished) {
-    // 用户接管了窗口：停止，不重试，不再操作页面。
-    result.status = "stopped_user_control";
-    await save();
-    console.log("STOP: 用户已接管窗口或空间失效，脚本停止，不重试。");
-    process.exitCode = 5;
-  } else if (!finished) {
-    try { await done("failed", ["p1"]); } catch (e2) { result.status = "failed"; await save(); }
-    process.exitCode = 1;
+  const errMsg = String(e && e.message || e);
+  if (finished) {
+    console.log("[warn] post-finish cleanup error:", errMsg);
+  } else {
+    result.error = errMsg;
+    console.log("[error]", result.error);
+    if (/control|inactive|unassigned|taken over/i.test(result.error)) {
+      // 用户接管了窗口：停止，不重试，不再操作页面。
+      result.status = "stopped_user_control";
+      await save();
+      console.log("STOP: 用户已接管窗口或空间失效，脚本停止，不重试。");
+      process.exitCode = 5;
+    } else {
+      try { await done("failed", ["p1"]); } catch (e2) { result.status = "failed"; await save(); }
+      process.exitCode = 1;
+    }
   }
 }
 await save();
+process.exit(
+  resolveNovelSubmitExitCode({
+    status: result.status,
+    submitted: result.submitted,
+    submitRequested: SUBMIT_REQUESTED,
+  }),
+);
