@@ -502,3 +502,283 @@ export function isDouyinPublishEditorUrl(rawUrl) {
   }
 }
 
+/**
+ * Dynamic progress-aware upload watchdog for large-video uploads (e.g. 500MB+ 2K videos on slow uplink).
+ * Renews the active deadline whenever upload progress advances (up to `maxTotalTimeoutMs`),
+ * while still failing promptly if progress stalls for `stallTimeoutMs`.
+ */
+export function createUploadWatchdog({
+  baseTimeoutMs = 600_000,
+  stallTimeoutMs = 240_000,
+  maxTotalTimeoutMs = 1_800_000,
+  nowFn = () => Date.now(),
+} = {}) {
+  const safeBase = Math.max(10_000, Number(baseTimeoutMs) || 600_000);
+  const safeStall = Math.max(10_000, Number(stallTimeoutMs) || 240_000);
+  const safeMax = Math.max(safeBase, Number(maxTotalTimeoutMs) || 1_800_000);
+  const startedAt = nowFn();
+  let deadline = startedAt + safeBase;
+  let lastProgressAt = startedAt;
+  let lastProgressKey = null;
+  let sawProgress = false;
+  let progressMoves = 0;
+
+  return {
+    baseTimeoutMs: safeBase,
+    stallTimeoutMs: safeStall,
+    maxTotalTimeoutMs: safeMax,
+    update({ uploading = false, progressKey = null, now = nowFn() } = {}) {
+      const key = progressKey != null && String(progressKey).trim() ? String(progressKey).trim() : null;
+      let renewed = false;
+      if (uploading && key) {
+        if (!sawProgress) {
+          sawProgress = true;
+          lastProgressKey = key;
+          lastProgressAt = now;
+        } else if (key !== lastProgressKey) {
+          progressMoves++;
+          lastProgressKey = key;
+          lastProgressAt = now;
+          const extended = Math.min(startedAt + safeMax, now + safeStall);
+          if (extended > deadline) {
+            deadline = extended;
+            renewed = true;
+          }
+        }
+      }
+      const hardExpired = now >= startedAt + safeMax;
+      const deadlineReached = now >= deadline;
+      // Never cut short below baseTimeoutMs, and never fire stalled during indeterminate (key === null) transcoding
+      const stalled = Boolean(
+        !hardExpired &&
+          deadlineReached &&
+          uploading &&
+          key &&
+          sawProgress &&
+          now >= startedAt + safeBase &&
+          now - lastProgressAt >= safeStall,
+      );
+      const expired = hardExpired || deadlineReached;
+      return {
+        expired,
+        stalled,
+        hardExpired,
+        renewed,
+        elapsedMs: Math.max(0, now - startedAt),
+        remainingMs: Math.max(0, deadline - now),
+        deadline,
+        lastProgressKey,
+        sawProgress,
+        progressMoves,
+      };
+    },
+  };
+}
+
+/**
+ * Pick the best `<input type="file">` candidate index when a selector matches multiple nodes
+ * (e.g. after reload when one input is visible and one is hidden).
+ * Prefers enabled + directly visible > enabled + visible parent wrapper > first enabled > 0.
+ */
+export function pickBestFileInputIndex(candidates = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return 0;
+  const enabled = candidates.filter((c) => !c?.disabled);
+  const pool = enabled.length > 0 ? enabled : candidates;
+  const directVisible = pool.find((c) => c?.visible === true);
+  if (directVisible && Number.isInteger(directVisible.index)) return directVisible.index;
+  const parentVisible = pool.find((c) => c?.parentVisible === true);
+  if (parentVisible && Number.isInteger(parentVisible.index)) return parentVisible.index;
+  return Number.isInteger(pool[0]?.index) ? pool[0].index : 0;
+}
+
+const HOTSPOT_STOP_TERMS = new Set([
+  '什么', '怎么', '为什么', '为何', '如何', '哪些', '哪里', '多少', '是否', '能否', '可以', '真的', '到底',
+  '最新', '消息', '曝光', '回应', '发声', '表示', '透露', '宣布', '发布', '出现', '发生', '开始', '传闻',
+  '今天', '今日', '刚刚', '正式', '已经', '正在', '竟然', '居然', '原来', '其实', '如果', '因为', '所以',
+  '但是', '不过', '还是', '或者', '以及', '关于', '这个', '那个', '我们', '他们', '自己', '一个', '没有',
+  '不是', '的是', '发现', '存在', '证据', '人类', '世界', '中国', '美国', '真相', '揭秘', '黑科技',
+  '视频', '网友', '大家', '官方', '媒体', '报道', '热点', '话题', '事件', '情况', '问题', '原因',
+]);
+
+function extractDomainTerms(rawText) {
+  const s = String(rawText || '').toLowerCase();
+  if (!s) return [];
+  const out = [];
+  const seen = new Set();
+  const push = (t) => {
+    const clean = t.trim();
+    if (!clean || seen.has(clean) || HOTSPOT_STOP_TERMS.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  for (const m of s.matchAll(/[a-z0-9]+(?:[.+_-][a-z0-9]+)*/g)) {
+    const tok = m[0];
+    // Require at least one ASCII letter (keeps 5g/6g/ai/gpt4, rejects bare years/numbers like 2026/100)
+    if (tok.length >= 2 && /[a-z]/i.test(tok)) push(tok);
+  }
+  for (const seg of s.split(/[^\u4e00-\u9fa5]+/)) {
+    if (seg.length < 2) continue;
+    if (seg.length <= 6) push(seg);
+    for (let i = 0; i <= seg.length - 3; i++) {
+      push(seg.slice(i, i + 3));
+    }
+    for (let i = 0; i <= seg.length - 2; i++) {
+      push(seg.slice(i, i + 2));
+    }
+  }
+  return out;
+}
+
+/**
+ * Conservative semantic relevance evaluator for Douyin auto-hotspot association.
+ * Prevents a single broad entity keyword (e.g. "马斯克") from auto-binding an unrelated
+ * trending headline (e.g. "马斯克称未发现外星人存在证据") on a 5G/6G/Starlink video.
+ */
+export function scoreHotspotRelevance(
+  candidateText,
+  { title = '', body = '', topics = [], explicitHotspot = '', keywords = [] } = {},
+) {
+  const clean = cleanSuggestLabel(candidateText);
+  const cleanLower = clean.toLowerCase();
+  if (!cleanLower) {
+    return { accepted: false, score: 0, matchedConcepts: [], coverageRatio: 0, reason: 'empty_candidate' };
+  }
+
+  // 1. Explicit user-specified `--hotspot` override
+  const explicitList = String(explicitHotspot || '')
+    .split(/[,，、|]+/)
+    .map((x) => x.replace(/^#/, '').trim())
+    .filter(Boolean);
+  if (explicitList.length > 0) {
+    const expScore = scoreCandidateMatch(clean, explicitList, { includeGeneralHints: false });
+    return {
+      accepted: expScore >= 500,
+      score: expScore,
+      matchedConcepts: expScore >= 500 ? explicitList : [],
+      coverageRatio: expScore >= 1000 ? 1 : expScore >= 500 ? 0.6 : 0,
+      reason: expScore >= 500 ? 'explicit_hotspot_match' : 'explicit_hotspot_mismatch',
+    };
+  }
+
+  // 2. Build distinct non-generic domain terms from topics, keywords, and title
+  const rawSpecific = [];
+  const seenSpecific = new Set();
+  const pushSpecific = (t) => {
+    const norm = String(t || '').replace(/^#/, '').trim();
+    const low = norm.toLowerCase();
+    if (!low || low.length < 2 || seenSpecific.has(low) || GENERIC_TOPIC_TAGS.has(norm) || HOTSPOT_STOP_TERMS.has(low)) {
+      return;
+    }
+    if (/^[0-9.+_-]+$/.test(low)) return;
+    seenSpecific.add(low);
+    rawSpecific.push(low);
+  };
+
+  for (const t of normalizeTopics(topics)) pushSpecific(t);
+  for (const k of Array.isArray(keywords) ? keywords : []) pushSpecific(k);
+  const titleStr = String(title || '').trim();
+  // Restrict extra-concept cross-check strictly to title + topics (never raw 600-char body prose!)
+  const titleContextText = `${titleStr} ${normalizeTopics(topics).join(' ')}`.toLowerCase();
+
+  // Also include letter-bearing alphanumeric tokens from title (e.g. 5g, 6g, ai, deepseek — not pure years like 2026)
+  for (const m of titleStr.toLowerCase().matchAll(/[a-z0-9]+(?:[.+_-][a-z0-9]+)*/g)) {
+    if (m[0].length >= 2 && /[a-z]/i.test(m[0])) pushSpecific(m[0]);
+  }
+
+  // Exact match to a non-generic specific keyword
+  if (rawSpecific.some((kw) => cleanLower === kw)) {
+    return {
+      accepted: true,
+      score: 1000,
+      matchedConcepts: [cleanLower],
+      coverageRatio: 1,
+      reason: 'exact_keyword_match',
+    };
+  }
+
+  // Match longest non-overlapping specific keywords inside `cleanLower`
+  const sortedSpecific = [...rawSpecific].sort((a, b) => b.length - a.length);
+  const covered = new Array(cleanLower.length).fill(false);
+  const specificMatches = [];
+  const matchedConcepts = [];
+  let longestMatchLen = 0;
+
+  const markSpan = (term) => {
+    let idx = cleanLower.indexOf(term);
+    while (idx !== -1) {
+      let overlaps = false;
+      for (let i = idx; i < idx + term.length; i++) {
+        if (covered[i]) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (!overlaps) {
+        for (let i = idx; i < idx + term.length; i++) covered[i] = true;
+        matchedConcepts.push(term);
+        if (term.length > longestMatchLen) longestMatchLen = term.length;
+        return true;
+      }
+      idx = cleanLower.indexOf(term, idx + 1);
+    }
+    return false;
+  };
+
+  for (const kw of sortedSpecific) {
+    if (markSpan(kw)) {
+      specificMatches.push(kw);
+    }
+  }
+
+  // Only cross-check uncovered remainder against title+topics when at least 1 specific keyword matched
+  const extraMatches = [];
+  if (specificMatches.length >= 1) {
+    let remainder = '';
+    for (let i = 0; i < cleanLower.length; i++) {
+      remainder += covered[i] ? ' ' : cleanLower[i];
+    }
+    const remainderTerms = extractDomainTerms(remainder).sort((a, b) => b.length - a.length);
+    for (const term of remainderTerms) {
+      if (term.length < 2) continue;
+      if (!titleContextText.includes(term)) continue;
+      if (markSpan(term)) {
+        extraMatches.push(term);
+      }
+    }
+  }
+
+  const coveredChars = covered.filter(Boolean).length;
+  const effectiveLen = cleanLower.replace(/\s+/g, '').length || 1;
+  const coverageRatio = Math.min(1, coveredChars / effectiveLen);
+  const strongExtraCount = extraMatches.filter((t) => t.length >= 3 || /[a-z]/i.test(t)).length;
+  const effectiveMultiConcept =
+    specificMatches.length >= 2 ||
+    (specificMatches.length >= 1 && strongExtraCount >= 1) ||
+    (specificMatches.length >= 1 && extraMatches.length >= 1 && coverageRatio >= 0.45);
+  const conceptCount = matchedConcepts.length;
+
+  const highConfidence =
+    effectiveMultiConcept ||
+    (specificMatches.length >= 1 && coverageRatio >= 0.55) ||
+    (longestMatchLen >= 5 && coverageRatio >= 0.4);
+
+  const score = highConfidence
+    ? Math.round(500 + conceptCount * 150 + coverageRatio * 300)
+    : Math.round(conceptCount * 80 + coverageRatio * 100);
+
+  return {
+    accepted: highConfidence,
+    score,
+    matchedConcepts,
+    extraMatches,
+    coverageRatio: Number(coverageRatio.toFixed(3)),
+    reason: highConfidence
+      ? effectiveMultiConcept
+        ? 'multi_concept_cross_match'
+        : 'high_coverage_match'
+      : specificMatches.length === 0
+        ? 'no_domain_overlap'
+        : 'single_term_low_coverage',
+  };
+}
+

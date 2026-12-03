@@ -30,6 +30,7 @@ import {
   suppressNativeFileDialog,
   readImageDimensions,
   toChannelsShortTitle,
+  createUploadWatchdog,
 } from '../lib/ego_dom.mjs';
 import { declareChannelsAiGenerated } from '../lib/ai_declare.mjs';
 
@@ -145,31 +146,52 @@ async function uploadVideo(fileAbs) {
   });
 }
 
-async function waitUploadDone(timeoutMs = Number(process.env.WEIXIN_CHANNELS_UPLOAD_TIMEOUT_MS || 480000)) {
-  const start = Date.now();
+async function waitUploadDone(
+  timeoutMs = Number(job.uploadTimeoutMs || process.env.WEIXIN_CHANNELS_UPLOAD_TIMEOUT_MS || 600_000),
+) {
+  const watchdog = createUploadWatchdog({
+    baseTimeoutMs: timeoutMs,
+    stallTimeoutMs: 240_000,
+    maxTotalTimeoutMs: Math.max(timeoutMs, 1_800_000),
+  });
   let ticks = 0;
   let lastReady = false;
-  while (Date.now() - start < timeoutMs) {
+  while (true) {
     const st = await evalAllRoots(page, (roots) => {
       for (const { name, root } of roots) {
         const text = (root.body?.innerText || root.textContent || '').replace(/\s+/g, ' ');
         const videos = root.querySelectorAll('video').length;
         const hasEditor = !!root.querySelector('.input-editor, [contenteditable="true"]');
-        const uploading = /上传中|正在上传|处理中|转码中|生成中|裁剪中|校验中|\d+\s*%/.test(text);
+        const nearPct =
+          text.match(/(?:上传中|正在上传|处理中|转码中|生成中|裁剪中|校验中|上传进度)[^%]{0,25}?(\d{1,3}(?:\.\d+)?)\s*%/) ||
+          text.match(/(\d{1,3}(?:\.\d+)?)\s*%[^%]{0,20}?(?:上传中|正在上传|处理中|转码中|校验中)/);
+        const progBar = root.querySelector('[role="progressbar"], [class*="progress-bar"], [class*="upload-progress"]');
+        const barVal = progBar ? (progBar.getAttribute('aria-valuenow') || progBar.style?.width || '').trim() : '';
+        const uploading = /上传中|正在上传|处理中|转码中|生成中|裁剪中|校验中/.test(text) || Boolean(nearPct);
         const ready = (videos > 0 || /删除视频|更换视频|编辑封面|删除/.test(text)) && hasEditor;
-        if (ready) return { root: name, videos, uploading, ready, snippet: text.slice(0, 120) };
+        const progressKey = [nearPct ? `${nearPct[1]}%` : '', barVal].filter(Boolean).join('|') || null;
+        if (ready || uploading) {
+          return { root: name, videos, uploading, ready, progressKey, snippet: text.slice(0, 120) };
+        }
       }
-      return { videos: 0, uploading: false, ready: false, snippet: '' };
+      return { videos: 0, uploading: false, ready: false, progressKey: null, snippet: '' };
     });
-    if (ticks % 5 === 0 || st.ready !== lastReady || st.uploading) {
-      console.log('upload wait', st);
+    const wd = watchdog.update({ uploading: st.uploading, progressKey: st.progressKey });
+    if (ticks % 5 === 0 || st.ready !== lastReady || wd.renewed) {
+      console.log('upload wait', Math.round(wd.elapsedMs / 1000) + 's', st, wd.renewed ? '(deadline renewed)' : '');
     }
     lastReady = !!st.ready;
     if (st.ready && !st.uploading && ticks >= 4) return st;
+    if (wd.expired) {
+      throw new Error(
+        wd.stalled
+          ? `WEIXIN_CHANNELS_UPLOAD_STALLED (last=${wd.lastProgressKey || 'unknown'})`
+          : `WEIXIN_CHANNELS_UPLOAD_TIMEOUT (${Math.round(wd.elapsedMs / 1000)}s, progress=${st.progressKey || 'none'})`,
+      );
+    }
     ticks++;
     await new Promise((r) => setTimeout(r, 2000));
   }
-  throw new Error('WEIXIN_CHANNELS_UPLOAD_TIMEOUT');
 }
 
 async function declareChannelsOriginal() {

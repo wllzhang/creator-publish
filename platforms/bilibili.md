@@ -20,6 +20,7 @@ allowed_modes: [ready, draft, submit]
 | partition / category | no | B站分区（未显式传参时按标题与标签智能推断，支持 `动物`/`动画`/`汽车`/`人工智能`/`科技数码`/`知识`） |
 | ai-generated | no | boolean flag（默认 `false`；传 `--ai-generated` 时在「创作声明」选择 `含AI生成内容` → `BILIBILI_AI_DECLARED`） |
 | hotspot / activity | no | optional explicit topic/activity search keyword(s); defaults to auto-derived keywords from `topics` + `title` |
+| upload-timeout-ms | no | optional base upload timeout in ms (default `600000`, auto-renewed up to `1800000` while upload progress advances; also captures `BILIBILI_UPLOAD_TIMEOUT_MS` into `job.json`) |
 | no-auto-hotspot / shot-dir | no | disable auto `推荐标签` / `参与话题` association or set screenshot directory |
 
 ## behavior

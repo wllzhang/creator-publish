@@ -77,7 +77,8 @@ function printHelp() {
   console.log(`Usage:
   node runtime/run.mjs --platform <id> [platform fields...] [--mode ready|draft|submit]
     [--space-name <name>] [--space-id <id>] [--human-preset default|careful]
-    [--allow-fingerprint-risk] [--result-file <path>] [--shot-dir <dir>] [--keep-open]
+    [--upload-timeout-ms <ms>] [--allow-fingerprint-risk] [--result-file <path>]
+    [--shot-dir <dir>] [--keep-open]
 
   node runtime/run.mjs --audit-fingerprint --profile-id "<id>" [--online] [--result-file <path>]
 
@@ -149,9 +150,18 @@ if (SOCIAL[platform]) {
   writeArgs.push('--platform', platform, '--out', jobOut);
   const w = runNode(path.join(HERE, 'write_job.mjs'), writeArgs);
   if (w !== 0) process.exit(w);
+  let egoTimeoutMs = 2_100_000;
+  try {
+    const writtenJob = JSON.parse(fs.readFileSync(jobOut, 'utf8'));
+    if (Number.isFinite(writtenJob?.uploadTimeoutMs) && writtenJob.uploadTimeoutMs > 0) {
+      egoTimeoutMs = Math.max(egoTimeoutMs, writtenJob.uploadTimeoutMs + 600_000);
+    }
+  } catch {
+    /* keep default */
+  }
   process.exit(
     runEgoMjs(path.join(HERE, SOCIAL[platform]), {
-      timeoutMs: 900_000,
+      timeoutMs: egoTimeoutMs,
       env: { CREATOR_PUBLISH_JOB: jobOut },
     }),
   );

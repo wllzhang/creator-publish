@@ -89,6 +89,30 @@ if (!['default', 'careful'].includes(humanPreset)) {
 const rawSchedule = args['schedule-time'] || args.schedule || null;
 const scheduleInfo = rawSchedule ? parseScheduleTime(rawSchedule) : null;
 const scheduleTime = scheduleInfo ? scheduleInfo.dateTimeStr : null;
+const PLATFORM_UPLOAD_TIMEOUT_ENV = {
+  bilibili: 'BILIBILI_UPLOAD_TIMEOUT_MS',
+  weixin_channels: 'WEIXIN_CHANNELS_UPLOAD_TIMEOUT_MS',
+  douyin: 'DOUYIN_UPLOAD_TIMEOUT_MS',
+  xiaohongshu: 'XHS_UPLOAD_TIMEOUT_MS',
+  youtube: 'YOUTUBE_UPLOAD_TIMEOUT_MS',
+};
+const rawUploadTimeout =
+  args['upload-timeout-ms'] !== undefined
+    ? args['upload-timeout-ms']
+    : process.env[PLATFORM_UPLOAD_TIMEOUT_ENV[platform]] || process.env.CREATOR_PUBLISH_UPLOAD_TIMEOUT_MS || null;
+let uploadTimeoutMs = null;
+if (rawUploadTimeout !== null && rawUploadTimeout !== undefined && rawUploadTimeout !== '') {
+  if (typeof rawUploadTimeout === 'boolean') {
+    console.error('invalid --upload-timeout-ms (expected integer >= 10000):', rawUploadTimeout);
+    process.exit(2);
+  }
+  const parsedTimeout = Number(rawUploadTimeout);
+  if (!Number.isFinite(parsedTimeout) || parsedTimeout < 10_000) {
+    console.error('invalid --upload-timeout-ms (expected integer >= 10000):', rawUploadTimeout);
+    process.exit(2);
+  }
+  uploadTimeoutMs = Math.round(parsedTimeout);
+}
 const keepOpen =
   mode === 'ready'
     ? true
@@ -104,6 +128,7 @@ const job = {
   allowFingerprintRisk,
   resultFile: absOrNull(args['result-file']),
   scheduleTime,
+  uploadTimeoutMs,
   keepOpen,
   aiGenerated,
   noOriginal,

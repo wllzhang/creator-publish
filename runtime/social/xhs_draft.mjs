@@ -171,7 +171,7 @@ async function uploadVideoAndWait(fileAbs) {
   });
   console.log('[xhs] 已注入视频文件，等待上传完成...');
 
-  const timeoutMs = Number(process.env.XHS_UPLOAD_TIMEOUT_MS || 360_000);
+  const timeoutMs = Number(job.uploadTimeoutMs || process.env.XHS_UPLOAD_TIMEOUT_MS || 360_000);
   const startMs = Date.now();
   let settledTicks = 0;
   let tick = 0;

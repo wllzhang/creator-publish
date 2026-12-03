@@ -593,7 +593,27 @@ try {
         { kind: 'button', step: 'wxmp_open_publish_settings_modal' },
       );
       if (openSendModal.ok) {
-        await human.pause(1300, 2000, '等待发表设置弹窗');
+        // Poll up to 8s for `.weui-desktop-dialog` + visible `label.weui-desktop-switch` to mount
+        let dialogMounted = false;
+        for (let waitIdx = 0; waitIdx < 16; waitIdx++) {
+          await human.pause(420, 560, waitIdx === 0 ? '等待发表设置弹窗' : '');
+          dialogMounted = await page.evaluate(() => {
+            const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
+              (d) => d.getBoundingClientRect().width > 250 && /群发通知|定时发表/.test(d.innerText || ''),
+            );
+            if (!dlg) return false;
+            return Array.from(dlg.querySelectorAll('label.weui-desktop-switch')).some((sw) => {
+              const r = sw.getBoundingClientRect();
+              const st = window.getComputedStyle(sw);
+              return r.width > 10 && r.height > 10 && st.display !== 'none' && st.visibility !== 'hidden';
+            });
+          });
+          if (dialogMounted) break;
+        }
+        if (!dialogMounted) {
+          console.warn('[wxmp] 等待发表设置弹窗(.weui-desktop-dialog)超时(8s)');
+        }
+
         const toggleDialogSwitch = async (labelText, wantChecked, stepName) => {
           const readSwitch = () =>
             page.evaluate((wantLbl) => {
@@ -602,12 +622,16 @@ try {
               );
               if (!dlg) return { found: false };
               const lbl = Array.from(dlg.querySelectorAll('.weui-desktop-form__label, label')).find(
-                (el) => (el.innerText || '').trim() === wantLbl,
+                (el) => (el.innerText || '').trim() === wantLbl && el.getBoundingClientRect().height > 0,
               );
               let parent = lbl?.parentElement;
               let sw = null;
               for (let i = 0; i < 4 && parent && !sw; i++) {
-                sw = parent.querySelector('label.weui-desktop-switch');
+                sw = Array.from(parent.querySelectorAll('label.weui-desktop-switch')).find((el) => {
+                  const r = el.getBoundingClientRect();
+                  const st = window.getComputedStyle(el);
+                  return r.width > 10 && r.height > 10 && st.display !== 'none' && st.visibility !== 'hidden';
+                });
                 parent = parent.parentElement;
               }
               if (!sw) return { found: false };
@@ -624,7 +648,12 @@ try {
               };
             }, labelText);
 
-          const st = await readSwitch();
+          let st = { found: false };
+          for (let retry = 0; retry < 6; retry++) {
+            st = await readSwitch();
+            if (st.found) break;
+            await human.pause(400, 560);
+          }
           if (!st.found) return false;
           if (st.checked !== wantChecked) {
             await human.clickWithScroll(
@@ -645,7 +674,7 @@ try {
         if (schedule) {
           const schedOn = await toggleDialogSwitch('定时发表', true, 'wxmp_enable_schedule');
           if (schedOn) {
-            await human.pause(500, 850);
+            await human.pause(550, 900);
             // Select target date in dropdown if different from currently selected label (今天/明天/M月D日)
             const now = new Date();
             const isToday =
@@ -665,38 +694,117 @@ try {
               schedule.dateStr,
             ].filter(Boolean);
 
-            const curDateTxt = await page.evaluate(() => {
-              const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
-                (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
+            const DATE_DD_TIMER_SELECTORS = [
+              '.mass-send__timer .weui-desktop-form__dropdown-label',
+              '[class*="timer"] .weui-desktop-form__dropdown-label',
+              '.mass-send__timer .weui-desktop-dropdown__btn',
+              '[class*="timer"] .weui-desktop-dropdown__btn',
+            ].join(', ');
+            const DATE_DD_BROAD_SELECTORS = [
+              '.weui-desktop-form__dropdown .weui-desktop-form__dropdown-label',
+              '.weui-desktop-form__dropdown-label',
+              '.weui-desktop-form__dropdown .weui-desktop-dropdown__btn',
+              '.weui-desktop-dropdown__btn',
+            ].join(', ');
+
+            const matchesDateLabel = (rawTxt, labels) => {
+              const txt = String(rawTxt || '').replace(/\s+/g, ' ').trim();
+              if (!txt) return false;
+              return labels.some((lbl) => {
+                if (txt === lbl) return true;
+                const esc = lbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                return new RegExp(`(?:^|[^0-9])${esc}(?:$|[^0-9])`).test(txt);
+              });
+            };
+
+            const readVisibleDateDropdown = () =>
+              page.evaluate(
+                ({ timerSel, broadSel }) => {
+                  const isVis = (el) => {
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 10 || r.height <= 10) return false;
+                    for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                      const st = window.getComputedStyle(cur);
+                      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                    }
+                    return true;
+                  };
+                  const looksLikeDate = (el) =>
+                    /今天|明天|后天|\d{1,2}月\d{1,2}日|\d{4}-\d{2}-\d{2}/.test((el.innerText || '').trim());
+                  const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
+                    (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
+                  );
+                  if (!dlg) return null;
+                  const timerCandidates = Array.from(dlg.querySelectorAll(timerSel)).filter(isVis);
+                  let dd = timerCandidates.find(looksLikeDate) || timerCandidates[0] || null;
+                  if (!dd) {
+                    const broadCandidates = Array.from(dlg.querySelectorAll(broadSel)).filter(isVis);
+                    // Outside timer containers, ONLY match dropdowns whose label actually looks like a date
+                    dd = broadCandidates.find(looksLikeDate) || null;
+                  }
+                  if (!dd) return null;
+                  const r = dd.getBoundingClientRect();
+                  return {
+                    text: (dd.innerText || '').replace(/\s+/g, ' ').trim(),
+                    x: r.left,
+                    y: r.top,
+                    width: r.width,
+                    height: r.height,
+                  };
+                },
+                { timerSel: DATE_DD_TIMER_SELECTORS, broadSel: DATE_DD_BROAD_SELECTORS },
               );
-              const dd = dlg?.querySelector('.mass-send__timer .weui-desktop-dropdown__btn, .weui-desktop-form__dropdown .weui-desktop-dropdown__btn, [class*="timer"] .weui-desktop-dropdown__btn, .weui-desktop-dropdown__btn');
-              return (dd?.innerText || '').trim();
-            });
-            if (curDateTxt && !dateLabels.some((lbl) => curDateTxt.includes(lbl))) {
+
+            // Poll briefly (~3s) for date dropdown to render after toggling 定时发表 ON
+            let curDateInfo = null;
+            for (let dTry = 0; dTry < 6; dTry++) {
+              curDateInfo = await readVisibleDateDropdown();
+              if (curDateInfo) break;
+              await human.pause(400, 560);
+            }
+            const curDateTxt = curDateInfo?.text || '';
+            if (curDateInfo && !matchesDateLabel(curDateTxt, dateLabels)) {
               await human.clickWithScroll(
                 () =>
-                  page.evaluate(() => {
-                    const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
-                      (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
-                    );
-                    const dd = dlg?.querySelector('.weui-desktop-dropdown__btn');
-                    if (!dd) return null;
-                    const r = dd.getBoundingClientRect();
-                    return r.width > 10 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-                  }),
+                  readVisibleDateDropdown().then((d) =>
+                    d ? { x: d.x, y: d.y, width: d.width, height: d.height } : null,
+                  ),
                 { kind: 'button', step: 'wxmp_open_schedule_date' },
               );
               await human.pause(450, 750);
               await human.clickWithScroll(
                 () =>
                   page.evaluate((labels) => {
+                    const isVis = (el) => {
+                      if (!el) return false;
+                      const r = el.getBoundingClientRect();
+                      if (r.width <= 10 || r.height <= 10) return false;
+                      for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                        const st = window.getComputedStyle(cur);
+                        if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                      }
+                      return true;
+                    };
+                    const matches = (rawTxt) => {
+                      const txt = String(rawTxt || '').replace(/\s+/g, ' ').trim();
+                      if (!txt) return false;
+                      return labels.some((lbl) => {
+                        if (txt === lbl) return true;
+                        const esc = lbl.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                        return new RegExp(`(?:^|[^0-9])${esc}(?:$|[^0-9])`).test(txt);
+                      });
+                    };
                     const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
                       (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
                     );
-                    const opts = Array.from(dlg?.querySelectorAll('.weui-desktop-dropdown__list-ele, li') || []).filter(
-                      (el) => el.getBoundingClientRect().height > 10,
-                    );
-                    const hit = opts.find((el) => labels.some((l) => (el.innerText || '').trim().includes(l)));
+                    const listSel = '.weui-desktop-dropdown__list-ele, .weui-desktop-dropdown__list li';
+                    let opts = dlg ? Array.from(dlg.querySelectorAll(listSel)).filter(isVis) : [];
+                    if (opts.length === 0) {
+                      // Handle WeChat portaled dropdown lists rendered directly under document.body
+                      opts = Array.from(document.querySelectorAll(listSel)).filter(isVis);
+                    }
+                    const hit = opts.find((el) => matches(el.innerText));
                     if (!hit) return null;
                     const r = hit.getBoundingClientRect();
                     return { x: r.left, y: r.top, width: r.width, height: r.height };
@@ -706,18 +814,43 @@ try {
               await human.pause(450, 750);
             }
 
-            // Pick target time HH:MM via WeChat MP time picker (`ol.weui-desktop-picker__time__hour` / `__minute`)
+            // Pick target time HH:MM via visible WeChat MP time input (skip hidden 0x0 "今天" input!)
+            const readVisibleTimeInput = () =>
+              page.evaluate(() => {
+                const isVis = (el) => {
+                  if (!el) return false;
+                  const r = el.getBoundingClientRect();
+                  if (r.width <= 20 || r.height <= 10) return false;
+                  for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                    const st = window.getComputedStyle(cur);
+                    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                  }
+                  return true;
+                };
+                const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
+                  (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
+                );
+                if (!dlg) return null;
+                const inputs = Array.from(
+                  dlg.querySelectorAll('input[placeholder="请选择时间"], .weui-desktop-picker__time input'),
+                ).filter(isVis);
+                const inp = inputs[0];
+                if (!inp) return null;
+                const r = inp.getBoundingClientRect();
+                return {
+                  value: (inp.value || '').trim(),
+                  x: r.left,
+                  y: r.top,
+                  width: r.width,
+                  height: r.height,
+                };
+              });
+
             await human.clickWithScroll(
               () =>
-                page.evaluate(() => {
-                  const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
-                    (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
-                  );
-                  const inp = dlg?.querySelector('input[placeholder="请选择时间"], .weui-desktop-picker__time input');
-                  if (!inp) return null;
-                  const r = inp.getBoundingClientRect();
-                  return r.width > 20 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-                }),
+                readVisibleTimeInput().then((t) =>
+                  t ? { x: t.x, y: t.y, width: t.width, height: t.height } : null,
+                ),
               { kind: 'input', step: 'wxmp_open_schedule_time' },
             );
             await human.pause(550, 900, '打开公众号定时时间面板');
@@ -729,10 +862,24 @@ try {
                 () =>
                   page.evaluate(
                     ({ sel, val }) => {
+                      const isVisCol = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        if (r.width <= 15 || r.height <= 30) return false;
+                        for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+                          const st = window.getComputedStyle(cur);
+                          if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) return false;
+                        }
+                        return true;
+                      };
                       const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
                         (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
                       );
-                      const col = dlg?.querySelector(sel);
+                      let cols = dlg ? Array.from(dlg.querySelectorAll(sel)).filter(isVisCol) : [];
+                      if (cols.length === 0) {
+                        cols = Array.from(document.querySelectorAll(sel)).filter(isVisCol);
+                      }
+                      const col = cols[0];
                       if (!col) return null;
                       const cr = col.getBoundingClientRect();
                       const hit = Array.from(col.querySelectorAll('li:not(.weui-desktop-picker__disabled)')).find(
@@ -746,7 +893,7 @@ try {
                             y: r.top,
                             width: r.width,
                             height: r.height,
-                            containerBox: cr.width > 15 && cr.height > 30 ? { x: cr.left, y: cr.top, width: cr.width, height: cr.height } : null,
+                            containerBox: { x: cr.left, y: cr.top, width: cr.width, height: cr.height },
                           }
                         : null;
                     },
@@ -775,17 +922,16 @@ try {
             );
             await human.pause(450, 750);
 
-            const timeVal = await page.evaluate(() => {
-              const dlg = Array.from(document.querySelectorAll('.weui-desktop-dialog')).find(
-                (d) => d.getBoundingClientRect().width > 250 && /定时发表/.test(d.innerText || ''),
-              );
-              return (dlg?.querySelector('input[placeholder="请选择时间"], .weui-desktop-picker__time input')?.value || '').trim();
-            });
-            scheduleSet = timeVal === schedule.timeStr;
+            const afterDateInfo = await readVisibleDateDropdown();
+            const afterTimeInfo = await readVisibleTimeInput();
+            const timeVal = afterTimeInfo?.value || '';
+            const actualDateTxt = afterDateInfo?.text || '';
+            const dateMatched = Boolean(afterDateInfo) && matchesDateLabel(actualDateTxt, dateLabels);
+            scheduleSet = timeVal === schedule.timeStr && dateMatched;
             console.log(
               scheduleSet
-                ? `WECHAT_MP_SCHEDULE_SET: ${schedule.dateStr} ${timeVal}`
-                : `[wxmp] 定时时间回显校验: expected=${schedule.timeStr}, actual=${timeVal}`,
+                ? `WECHAT_MP_SCHEDULE_SET: ${actualDateTxt || schedule.dateStr} ${timeVal}`
+                : `[wxmp] 定时时间回显校验: expected=${schedule.dateStr} ${schedule.timeStr}, actual=${actualDateTxt} ${timeVal}`,
             );
           }
         }

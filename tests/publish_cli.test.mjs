@@ -18,6 +18,7 @@ test('runtime/run.mjs --help exits 0 and documents all supported platforms and r
   assert.match(r.stdout, /--audit-fingerprint/);
   assert.match(r.stdout, /--space-name/);
   assert.match(r.stdout, /--human-preset/);
+  assert.match(r.stdout, /--upload-timeout-ms/);
   assert.match(r.stdout, /ready \(default\)/);
   for (const platform of [
     'douyin',
@@ -300,4 +301,74 @@ test('runtime/run.mjs ximalaya_audio and kdp_ebook validate --mode draft|submit 
   });
   assert.equal(kdpBadPrice.status, 2);
   assert.match(kdpBadPrice.stderr, /invalid --list-price/);
+});
+
+test('runtime/write_job.mjs captures --upload-timeout-ms and platform env var into job.json and validates bad values', () => {
+  const tmpOut = path.join(ROOT, '.tmp-test-upload-timeout-job.json');
+  const writeJob = path.join(ROOT, 'runtime', 'write_job.mjs');
+  const dummyVideo = path.join(ROOT, 'package.json');
+  try {
+    // 1) Captures BILIBILI_UPLOAD_TIMEOUT_MS from shell env (fixes Ego daemon env-inheritance gap)
+    const rEnv = spawnSync(
+      process.execPath,
+      [writeJob, '--platform', 'bilibili', '--profile-id', 'Profile 2', '--video', dummyVideo, '--title', 'Large 2K', '--out', tmpOut],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: { ...process.env, BILIBILI_UPLOAD_TIMEOUT_MS: '1200000' },
+      },
+    );
+    assert.equal(rEnv.status, 0, rEnv.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(tmpOut, 'utf8')).uploadTimeoutMs, 1_200_000);
+
+    // 2) Explicit --upload-timeout-ms overrides env
+    const rCli = spawnSync(
+      process.execPath,
+      [
+        writeJob,
+        '--platform',
+        'bilibili',
+        '--profile-id',
+        'Profile 2',
+        '--video',
+        dummyVideo,
+        '--title',
+        'Large 2K',
+        '--upload-timeout-ms',
+        '1500000',
+        '--out',
+        tmpOut,
+      ],
+      {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: { ...process.env, BILIBILI_UPLOAD_TIMEOUT_MS: '900000' },
+      },
+    );
+    assert.equal(rCli.status, 0, rCli.stderr);
+    assert.equal(JSON.parse(fs.readFileSync(tmpOut, 'utf8')).uploadTimeoutMs, 1_500_000);
+
+    // 3) Rejects bare boolean or too-small timeout with exit code 2
+    const rBare = spawnSync(
+      process.execPath,
+      [writeJob, '--platform', 'bilibili', '--profile-id', 'Profile 2', '--video', dummyVideo, '--title', 'Large 2K', '--upload-timeout-ms', '--keep-open', '--out', tmpOut],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    assert.equal(rBare.status, 2);
+    assert.match(rBare.stderr, /invalid --upload-timeout-ms/);
+
+    const rSmall = spawnSync(
+      process.execPath,
+      [writeJob, '--platform', 'bilibili', '--profile-id', 'Profile 2', '--video', dummyVideo, '--title', 'Large 2K', '--upload-timeout-ms', '500', '--out', tmpOut],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    assert.equal(rSmall.status, 2);
+    assert.match(rSmall.stderr, /invalid --upload-timeout-ms/);
+  } finally {
+    try {
+      fs.unlinkSync(tmpOut);
+    } catch {
+      /* ignore */
+    }
+  }
 });

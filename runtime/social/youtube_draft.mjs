@@ -320,7 +320,7 @@ async function selectRadioDeep(page, human, { exactNames, textRegex, sectionRege
 }
 
 async function waitForUploadAndDraftSave(page, human) {
-  const timeoutMs = Number(process.env.YOUTUBE_UPLOAD_TIMEOUT_MS || 90_000);
+  const timeoutMs = Number(job.uploadTimeoutMs || process.env.YOUTUBE_UPLOAD_TIMEOUT_MS || 90_000);
   const start = Date.now();
   let lastSnapshot = {};
   while (Date.now() - start < timeoutMs) {

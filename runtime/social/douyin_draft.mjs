@@ -21,11 +21,13 @@ import {
   deriveHotspotKeywords,
   cleanSuggestLabel,
   scoreCandidateMatch,
+  scoreHotspotRelevance,
   parseScheduleTime,
   matchesScheduleTime,
   isDouyinPublishEditorUrl,
   suppressNativeFileDialog,
   readImageDimensions,
+  createUploadWatchdog,
 } from '../lib/ego_dom.mjs';
 import { declareDouyinAiGenerated } from '../lib/ai_declare.mjs';
 
@@ -558,15 +560,33 @@ async function associateDouyinHotspotAndActivity(page, human) {
 
       if (opts.length) {
         const ranked = opts
-          .map((o) => ({ ...o, score: scoreCandidateMatch(o.text, hotspotKeywords, { includeGeneralHints: true }) }))
-          .sort((a, b) => b.score - a.score);
+          .map((o) => {
+            const rel = scoreHotspotRelevance(o.text, {
+              title: rawTitle || title,
+              body: bodyText,
+              topics,
+              explicitHotspot: job.hotspot || '',
+              keywords: hotspotKeywords,
+            });
+            return { ...o, ...rel };
+          })
+          .sort((a, b) => Number(b.accepted) - Number(a.accepted) || b.score - a.score);
         const pick = ranked[0];
-        if (pick && (pick.score > 0 || opts.length <= 10)) {
+        if (pick && pick.accepted) {
           await human.clickBox(pick, { kind: 'button' });
-          console.log('DOUYIN_HOTSPOT_ASSOCIATED:', pick.text);
+          console.log(
+            'DOUYIN_HOTSPOT_ASSOCIATED:',
+            pick.text,
+            JSON.stringify({ score: pick.score, matched: pick.matchedConcepts, coverage: pick.coverageRatio }),
+          );
           hotspotAssociated = true;
           await human.pause(400, 700);
           break;
+        }
+        if (pick) {
+          console.log(
+            `[dy] skipped low-relevance hotspot "${pick.text.slice(0, 40)}" (reason=${pick.reason}, matched=${JSON.stringify(pick.matchedConcepts)}, coverage=${pick.coverageRatio})`,
+          );
         }
       }
     }
@@ -663,13 +683,19 @@ async function dismissResumeBanner(page, human) {
 
 async function uploadDouyinVideoWithRetry(page, human, filePath) {
   const maxAttempts = Number(process.env.DOUYIN_UPLOAD_RETRIES || 3);
-  const uploadTimeoutMs = Number(process.env.DOUYIN_UPLOAD_TIMEOUT_MS || 600_000);
+  const baseUploadTimeoutMs = Number(job.uploadTimeoutMs || process.env.DOUYIN_UPLOAD_TIMEOUT_MS || 600_000);
+  const maxUploadTimeoutMs = Math.max(baseUploadTimeoutMs, 1_800_000);
 
   let lastReason = 'unknown';
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     if (attempt > 1) {
       console.warn(`[dy] 上传重试第 ${attempt}/${maxAttempts} 次（上次原因: ${lastReason}）...`);
-      await page.goto('https://creator.douyin.com/creator-micro/content/upload', { waitUntil: 'load' }).catch(() => {});
+      await page
+        .goto('https://creator.douyin.com/creator-micro/content/upload', {
+          waitUntil: 'domcontentloaded',
+          timeout: 60000,
+        })
+        .catch(() => {});
       await suppressNativeFileDialog(page);
       await human.pause(2400, 4100, '重试上传页加载');
     }
@@ -733,13 +759,18 @@ async function uploadDouyinVideoWithRetry(page, human, filePath) {
       continue;
     }
 
-    const startMs = Date.now();
+    const watchdog = createUploadWatchdog({
+      baseTimeoutMs: baseUploadTimeoutMs,
+      stallTimeoutMs: 240_000,
+      maxTotalTimeoutMs: maxUploadTimeoutMs,
+    });
     let ticks = 0;
     let settledTicks = 0;
     let uploadSucceeded = false;
     let uploadFailed = false;
+    let lastWd = null;
 
-    while (Date.now() - startMs < uploadTimeoutMs) {
+    while (true) {
       const st = await page.evaluate(() => {
         const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
         const hasTitle = !!document.querySelector('input[placeholder*="填写作品标题"]');
@@ -771,8 +802,12 @@ async function uploadDouyinVideoWithRetry(page, human, filePath) {
         break;
       }
 
-      if (ticks % 5 === 0 || st.uploading) {
-        console.log('[dy] upload wait', Math.round((Date.now() - startMs) / 1000) + 's', JSON.stringify(st));
+      const progressKey = st.pct != null ? `${st.pct}%` : null;
+      const wd = watchdog.update({ uploading: st.uploading, progressKey });
+      lastWd = wd;
+
+      if (ticks % 5 === 0 || wd.renewed || (st.uploading && ticks % 3 === 0)) {
+        console.log('[dy] upload wait', Math.round(wd.elapsedMs / 1000) + 's', JSON.stringify(st), wd.renewed ? '(deadline renewed)' : '');
       }
 
       if (st.hasTitle && !st.uploading) {
@@ -785,6 +820,10 @@ async function uploadDouyinVideoWithRetry(page, human, filePath) {
         settledTicks = 0;
       }
 
+      if (wd.expired) {
+        break;
+      }
+
       ticks++;
       await new Promise((r) => setTimeout(r, 2000));
     }
@@ -794,7 +833,9 @@ async function uploadDouyinVideoWithRetry(page, human, filePath) {
       return;
     }
     if (!uploadFailed) {
-      lastReason = `upload timeout after ${Math.round(uploadTimeoutMs / 1000)}s`;
+      lastReason = lastWd?.stalled
+        ? `upload stalled for ${Math.round(watchdog.stallTimeoutMs / 1000)}s (last=${lastWd.lastProgressKey || 'unknown'})`
+        : `upload timeout after ${Math.round((lastWd?.elapsedMs || baseUploadTimeoutMs) / 1000)}s`;
     }
   }
 
@@ -821,7 +862,12 @@ let handoffForUser = false;
 
 try {
   console.log('Navigating Douyin upload...');
-  await page.goto('https://creator.douyin.com/creator-micro/content/upload', { waitUntil: 'load' });
+  await page
+    .goto('https://creator.douyin.com/creator-micro/content/upload', {
+      waitUntil: 'domcontentloaded',
+      timeout: 60000,
+    })
+    .catch((e) => console.warn('[dy] goto note:', String(e?.message || e).slice(0, 140)));
   await suppressNativeFileDialog(page);
   await human.pause(2400, 4200, '上传页加载');
 

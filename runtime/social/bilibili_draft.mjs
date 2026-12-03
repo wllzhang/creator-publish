@@ -25,6 +25,7 @@ import {
   scoreCandidateMatch,
   parseScheduleTime,
   suppressNativeFileDialog,
+  createUploadWatchdog,
 } from '../lib/ego_dom.mjs';
 import { declareBilibiliAiGenerated } from '../lib/ai_declare.mjs';
 
@@ -810,9 +811,13 @@ try {
   }
 
   let formReady = false;
+  let lastUploadFailReason = 'BILIBILI_UPLOAD_FORM_NOT_LOADED';
+  const baseUploadTimeoutMs = Number(job.uploadTimeoutMs || process.env.BILIBILI_UPLOAD_TIMEOUT_MS || 600_000);
+  const maxUploadTimeoutMs = Math.max(baseUploadTimeoutMs, 1_800_000);
+
   for (let attempt = 1; attempt <= 2; attempt++) {
     if (attempt > 1) {
-      console.warn('[bili] 上传后未出现表单，刷新上传页重试一次...');
+      console.warn(`[bili] ${lastUploadFailReason}，刷新上传页重试一次...`);
       await page.goto('https://member.bilibili.com/platform/upload/video/frame', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
       await suppressNativeFileDialog(page);
       await human.pause(2800, 4800, '重试上传页加载');
@@ -854,33 +859,97 @@ try {
       step: 'bili_upload_video',
     });
 
-    let waited = 0;
+    const watchdog = createUploadWatchdog({
+      baseTimeoutMs: baseUploadTimeoutMs,
+      stallTimeoutMs: 240_000,
+      maxTotalTimeoutMs: maxUploadTimeoutMs,
+    });
     let noFormTicks = 0;
-    const uploadTimeoutMs = Number(process.env.BILIBILI_UPLOAD_TIMEOUT_MS || 480_000);
-    while (waited < uploadTimeoutMs) {
+    let tickCount = 0;
+    let lastUploadWasTimeoutOrStall = false;
+    let lastSt = { hasForm: false, uploading: false, progressKey: null };
+    while (true) {
       const st = await page.evaluate(() => {
         const titleInp = document.querySelector('input[placeholder="请输入稿件标题"]');
-        const body = document.body?.innerText || '';
-        const uploading = /上传中|转码中|处理中/.test(body);
-        return { hasForm: !!titleInp, uploading };
+        const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
+        const failed = /上传失败|上传异常|网络错误|上传中断/.test(body);
+        const uploading = !failed && /上传中|转码中|处理中/.test(body);
+        // Scope progress extraction strictly to upload/progress widgets or text near upload keywords
+        const uploadNodes = Array.from(
+          document.querySelectorAll('[role="progressbar"], [class*="upload"], [class*="progress"]'),
+        );
+        let pctStr = '';
+        let sizeStr = '';
+        let barVal = '';
+        for (const el of uploadNodes) {
+          const av = (el.getAttribute('aria-valuenow') || '').trim();
+          const sw = (el.style?.width || '').trim();
+          if (!barVal && (av || /^\d+(?:\.\d+)?%$/.test(sw))) {
+            barVal = av || sw;
+          }
+          const txt = (el.innerText || '').replace(/\s+/g, ' ');
+          if (!pctStr) {
+            const m = txt.match(/(\d{1,3}(?:\.\d+)?)\s*%/);
+            if (m) pctStr = `${m[1]}%`;
+          }
+          if (!sizeStr) {
+            const sm = txt.match(/(\d+(?:\.\d+)?\s*[KMG]B\s*\/\s*\d+(?:\.\d+)?\s*[KMG]B)/i);
+            if (sm) sizeStr = sm[1];
+          }
+        }
+        if (!pctStr) {
+          const nearPct =
+            body.match(/(?:上传中|上传进度|已上传|转码中)[^%]{0,30}?(\d{1,3}(?:\.\d+)?)\s*%/) ||
+            body.match(/(\d{1,3}(?:\.\d+)?)\s*%[^%]{0,20}?(?:上传中|已上传|转码中)/);
+          if (nearPct) pctStr = `${nearPct[1]}%`;
+        }
+        if (!sizeStr) {
+          const sm = body.match(/(\d+(?:\.\d+)?\s*[KMG]B\s*\/\s*\d+(?:\.\d+)?\s*[KMG]B)/i);
+          if (sm) sizeStr = sm[1];
+        }
+        // Only emit a measurable progressKey; pass null when uploading/transcoding without numeric progress
+        const progressKey = [pctStr, sizeStr, barVal].filter(Boolean).join('|') || null;
+        return { hasForm: !!titleInp, uploading, failed, progressKey };
       });
-      console.log('upload wait', waited, st);
+      lastSt = st;
+      const wd = watchdog.update({ uploading: st.uploading, progressKey: st.progressKey });
+      if (tickCount % 5 === 0 || wd.renewed || st.failed || !st.uploading) {
+        console.log('upload wait', Math.round(wd.elapsedMs / 1000) + 's', st, wd.renewed ? '(deadline renewed)' : '');
+      }
+      if (st.failed) {
+        lastUploadFailReason = 'BILIBILI_UPLOAD_FAILED_IN_PAGE';
+        break;
+      }
       if (st.hasForm && !st.uploading) {
         formReady = true;
         break;
       }
       if (!st.hasForm && !st.uploading) {
         noFormTicks++;
-        if (noFormTicks >= 12) break;
+        if (noFormTicks >= 12) {
+          lastUploadFailReason = '上传后未出现表单';
+          break;
+        }
       } else {
         noFormTicks = 0;
       }
+      if (wd.expired) {
+        lastUploadWasTimeoutOrStall = true;
+        lastUploadFailReason = wd.stalled
+          ? `视频上传进度停滞超过 ${Math.round(watchdog.stallTimeoutMs / 1000)}s (last=${wd.lastProgressKey || 'unknown'})`
+          : `视频上传超过上限 ${Math.round(wd.elapsedMs / 1000)}s (hasForm=${st.hasForm}, uploading=${st.uploading}, progress=${st.progressKey || 'unknown'})`;
+        break;
+      }
+      tickCount++;
       await human.pause(1500, 2200);
-      waited += 2000;
     }
     if (formReady) break;
+    // 若已在上传中但最终超时/停滞，不盲目二次重载打断；只有明确失败或未出表单才重试一次
+    if (lastSt.hasForm && lastSt.uploading && lastUploadWasTimeoutOrStall) {
+      break;
+    }
   }
-  if (!formReady) throw new Error('BILIBILI_UPLOAD_FORM_NOT_LOADED');
+  if (!formReady) throw new Error(`BILIBILI_UPLOAD_FORM_NOT_LOADED: ${lastUploadFailReason}`);
   await human.pause(3200, 5600, '表单就绪');
 
   // 1) Humanized title fill (no prototype value setter)

@@ -14,6 +14,7 @@ import {
   gapFactor,
   keyGap,
   splitHumanPhrases,
+  createHumanSession,
 } from '../runtime/lib/human_ego.mjs';
 import {
   evaluateFingerprintSignals,
@@ -42,6 +43,9 @@ import {
   matchesScheduleTime,
   analyzeCaptionHashtagState,
   isDouyinPublishEditorUrl,
+  createUploadWatchdog,
+  pickBestFileInputIndex,
+  scoreHotspotRelevance,
 } from '../runtime/lib/ego_dom.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -608,6 +612,232 @@ test('ego_dom: isDouyinPublishEditorUrl blocks /content/manage drift and allows 
   assert.equal(isDouyinPublishEditorUrl('https://creator.douyin.com/creator-micro/home'), false);
   assert.equal(isDouyinPublishEditorUrl('https://www.douyin.com/creator-micro/content/post/video'), false);
   assert.equal(isDouyinPublishEditorUrl(''), false);
+});
+
+test('ego_dom: createUploadWatchdog renews active large-video upload, catches stalls, and enforces maxTotalTimeoutMs', () => {
+  let now = 1_000_000;
+  const wd = createUploadWatchdog({
+    baseTimeoutMs: 480_000,
+    stallTimeoutMs: 240_000,
+    maxTotalTimeoutMs: 1_800_000,
+    nowFn: () => now,
+  });
+
+  // Steady progress through 780s (well beyond old 480s hard timeout for 494MB 2K upload)
+  now += 200_000;
+  let st = wd.update({ uploading: true, progressKey: 'uploading|32%' });
+  assert.equal(st.expired, false);
+  assert.equal(st.stalled, false);
+
+  now += 200_000; // elapsed=400s -> deadline extends to 640s
+  st = wd.update({ uploading: true, progressKey: 'uploading|64%' });
+  assert.equal(st.expired, false);
+  assert.equal(st.renewed, true);
+
+  now += 200_000; // elapsed=600s (> 480s!) -> still alive and renews to 840s
+  st = wd.update({ uploading: true, progressKey: 'uploading|88%' });
+  assert.equal(st.expired, false);
+  assert.equal(st.renewed, true);
+
+  // Progress freezes at 88% for 240s (past baseTimeoutMs=480s!) -> detected as stalled
+  now += 240_000;
+  st = wd.update({ uploading: true, progressKey: 'uploading|88%' });
+  assert.equal(st.stalled, true);
+  assert.equal(st.expired, true);
+
+  // Indeterminate upload/transcode (progressKey === null) MUST honor full baseTimeoutMs and NEVER false-stall at 240s
+  let nowInd = 3_000_000;
+  const wdInd = createUploadWatchdog({
+    baseTimeoutMs: 1_200_000,
+    stallTimeoutMs: 240_000,
+    maxTotalTimeoutMs: 1_800_000,
+    nowFn: () => nowInd,
+  });
+  nowInd += 300_000; // 300s > 240s stallTimeoutMs, still < 1200s baseTimeoutMs
+  let indSt = wdInd.update({ uploading: true, progressKey: null });
+  assert.equal(indSt.stalled, false);
+  assert.equal(indSt.expired, false);
+  // Even after seeing initial 99%, switching to indeterminate transcode (null) or staying < baseTimeoutMs must not cut short baseTimeoutMs
+  indSt = wdInd.update({ uploading: true, progressKey: '99%' });
+  nowInd += 300_000; // elapsed = 600s < 1200s
+  indSt = wdInd.update({ uploading: true, progressKey: null });
+  assert.equal(indSt.stalled, false);
+  assert.equal(indSt.expired, false);
+  nowInd += 600_000; // elapsed = 1200s == baseTimeoutMs
+  indSt = wdInd.update({ uploading: true, progressKey: null });
+  assert.equal(indSt.expired, true);
+  assert.equal(indSt.stalled, false);
+
+  // Separate watchdog verifying maxTotalTimeoutMs hard ceiling even with continuous progress
+  let now2 = 5_000_000;
+  const wdHard = createUploadWatchdog({
+    baseTimeoutMs: 600_000,
+    stallTimeoutMs: 240_000,
+    maxTotalTimeoutMs: 1_200_000,
+    nowFn: () => now2,
+  });
+  for (let i = 1; i <= 5; i++) {
+    now2 += 200_000;
+    const step = wdHard.update({ uploading: true, progressKey: `uploading|${i * 15}%` });
+    assert.equal(step.expired, false);
+  }
+  now2 += 200_000; // elapsed = 1_200_000 == maxTotalTimeoutMs
+  const finalStep = wdHard.update({ uploading: true, progressKey: 'uploading|99%' });
+  assert.equal(finalStep.hardExpired, true);
+  assert.equal(finalStep.expired, true);
+});
+
+test('human_ego: pickBestFileInputIndex and attachFiles disambiguate 1 visible + 1 hidden file inputs without ElementResolutionError', async () => {
+  assert.equal(
+    pickBestFileInputIndex([
+      { index: 0, visible: false, parentVisible: false, disabled: false },
+      { index: 1, visible: true, parentVisible: true, disabled: false },
+    ]),
+    1,
+  );
+  assert.equal(
+    pickBestFileInputIndex([
+      { index: 0, visible: false, parentVisible: false, disabled: false },
+      { index: 1, visible: false, parentVisible: true, disabled: false },
+    ]),
+    1,
+  );
+  assert.equal(
+    pickBestFileInputIndex([
+      { index: 0, visible: true, parentVisible: true, disabled: true },
+      { index: 1, visible: false, parentVisible: true, disabled: false },
+    ]),
+    1,
+  );
+
+  // 1) Page with locator(): disambiguates 2 matched inputs (1 hidden, 1 visible) via .nth(1) without calling trigger click
+  const locatorCalls = [];
+  let triggerCalled = false;
+  const pageWithLocator = {
+    async evaluate() {
+      return {
+        root: 'document',
+        matches: [
+          { index: 0, visible: false, parentVisible: false, disabled: false },
+          { index: 1, visible: true, parentVisible: true, disabled: false },
+        ],
+      };
+    },
+    locator(sel) {
+      return {
+        nth(idx) {
+          return {
+            async setInputFiles(payload) {
+              locatorCalls.push({ sel, idx, payload });
+            },
+          };
+        },
+      };
+    },
+    async setInputFiles() {
+      throw new Error('ElementResolutionError: strict mode violation: resolved to 2 elements');
+    },
+  };
+  const human1 = createHumanSession(pageWithLocator, { overrides: { pause_scale: 0 } });
+  const res1 = await human1.attachFiles({
+    files: '/tmp/video-2k.mp4',
+    readOnlyInputSelectors: ['input[type="file"][accept*=".mp4"]'],
+    getUploadTriggerBox: async () => {
+      triggerCalled = true;
+      return { x: 10, y: 10, width: 100, height: 40 };
+    },
+    step: 'bili_upload_video',
+  });
+  assert.equal(res1.ok, true);
+  assert.equal(res1.via, 'setInputFiles:input[type="file"][accept*=".mp4"][1]');
+  assert.equal(triggerCalled, false);
+  assert.deepEqual(locatorCalls, [
+    { sel: 'input[type="file"][accept*=".mp4"]', idx: 1, payload: '/tmp/video-2k.mp4' },
+  ]);
+
+  // 2) Page without locator(): falls back cleanly to read-only CDP DOM.setFileInputFiles for bestIdx=1
+  const cdpCalls = [];
+  const pageWithCdp = {
+    async evaluate() {
+      return {
+        root: 'document',
+        matches: [
+          { index: 0, visible: false, parentVisible: false, disabled: false },
+          { index: 1, visible: true, parentVisible: true, disabled: false },
+        ],
+      };
+    },
+    async cdp(method, params) {
+      cdpCalls.push([method, params]);
+      if (method === 'DOM.getDocument') return { root: { nodeId: 1 } };
+      if (method === 'DOM.querySelectorAll') return { nodeIds: [101, 202] };
+      if (method === 'DOM.setFileInputFiles') return {};
+      return {};
+    },
+    async setInputFiles() {
+      throw new Error('ElementResolutionError: strict mode violation: resolved to 2 elements');
+    },
+  };
+  const human2 = createHumanSession(pageWithCdp, { overrides: { pause_scale: 0 } });
+  const res2 = await human2.attachFiles({
+    files: '/tmp/video-2k.mp4',
+    readOnlyInputSelectors: ['input[type="file"][accept*=".mp4"]'],
+    step: 'bili_upload_video_cdp',
+  });
+  assert.equal(res2.ok, true);
+  assert.equal(res2.via, 'cdp_setFileInputFiles:input[type="file"][accept*=".mp4"][1]');
+  assert.deepEqual(cdpCalls[2], ['DOM.setFileInputFiles', { nodeId: 202, files: ['/tmp/video-2k.mp4'] }]);
+});
+
+test('ego_dom: scoreHotspotRelevance blocks unrelated single-entity Douyin hotspots (Issue #7.4 regression)', () => {
+  const starlinkCtx = {
+    title: '5G还没用明白6G就来了，马斯克星链手机直连到底什么黑科技',
+    body: '6G低轨卫星通信与星链直连手机，彻底覆盖沙漠海洋无信号盲区，三大运营商同步布局天地一体网络。',
+    topics: ['6G', '星链', '马斯克', '手机直连', '通信科技'],
+  };
+
+  // Exact Issue #7.4 regression (including realistic 400+ char body containing "发现"/"存在" and year "2026" in title)
+  const realisticStarlinkCtx = {
+    ...starlinkCtx,
+    title: '2026年5G还没用明白6G就来了，马斯克星链手机直连到底什么黑科技',
+    body:
+      '很多观众发现，其实手机在沙漠和海洋一直存在信号盲区问题，之前没有证据表明传统基站能彻底解决覆盖难题。' +
+      '2026年随着6G低轨卫星通信与星链直连手机技术成熟，三大运营商同步布局天地一体网络，真正打通最后1%的无信号区域。',
+  };
+  const alien = scoreHotspotRelevance('马斯克称未发现外星人存在证据', realisticStarlinkCtx);
+  assert.equal(alien.accepted, false, `unexpectedly accepted: ${JSON.stringify(alien)}`);
+  assert.equal(alien.reason, 'single_term_low_coverage');
+  assert.deepEqual(alien.matchedConcepts, ['马斯克']);
+
+  const alienYear = scoreHotspotRelevance('2026年马斯克回应外星人传闻', realisticStarlinkCtx);
+  assert.equal(alienYear.accepted, false, `unexpectedly accepted year-overlap: ${JSON.stringify(alienYear)}`);
+
+  // Multi-concept relevant headline MUST be accepted
+  const relevant = scoreHotspotRelevance('马斯克星链手机直连最新进展', starlinkCtx);
+  assert.equal(relevant.accepted, true, `expected accept: ${JSON.stringify(relevant)}`);
+  assert.ok(relevant.matchedConcepts.length >= 2);
+  assert.ok(relevant.score >= 500);
+
+  // High-coverage concise topic MUST be accepted
+  const concise = scoreHotspotRelevance('6G卫星直连手机', starlinkCtx);
+  assert.equal(concise.accepted, true, `expected accept: ${JSON.stringify(concise)}`);
+
+  // Completely unrelated headline MUST be rejected
+  const unrelated = scoreHotspotRelevance('娱乐圈某顶流官宣新剧定档', starlinkCtx);
+  assert.equal(unrelated.accepted, false);
+  assert.equal(unrelated.reason, 'no_domain_overlap');
+
+  // Generic single-term headline MUST be rejected
+  const generic = scoreHotspotRelevance('最新科技大事件盘点合集', starlinkCtx);
+  assert.equal(generic.accepted, false);
+
+  // Explicit --hotspot user override MUST be accepted when matching explicit keyword
+  const explicit = scoreHotspotRelevance('马斯克星链计划更新', {
+    ...starlinkCtx,
+    explicitHotspot: '马斯克星链',
+  });
+  assert.equal(explicit.accepted, true);
+  assert.equal(explicit.reason, 'explicit_hotspot_match');
 });
 
 test('static fingerprint regression gate: zero anti-pattern violations across all publishing adapters', () => {

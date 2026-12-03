@@ -13,6 +13,8 @@
  * - Zero-DOM-mutation file attachment (read-only selectors or `waitForFileChooser` + real click)
  */
 
+import { pickBestFileInputIndex } from './ego_dom.mjs';
+
 export const HUMAN_PRESETS = {
   default: {
     // Keyboard (CHI 2018 136M Keystrokes inspired)
@@ -849,8 +851,11 @@ export function createHumanSession(page, { preset = 'default', telemetry = null,
 
   /**
    * Zero-DOM-mutation file upload:
-   * 1) If a read-only CSS selector uniquely resolves an <input type="file">, use `page.setInputFiles` directly.
+   * 1) If a read-only CSS selector resolves `<input type="file">`, inspect visibility/disabled state across
+   *    all matches (disambiguating `1 visible, 1 hidden` duplicates after reload) and attach directly.
    * 2) Otherwise intercept file chooser via CDP and perform a real humanized click on the upload area/button.
+   * 3) Multi-match fallback uses `locator.nth(bestIdx)` or read-only CDP `DOM.setFileInputFiles` (never throws
+   *    strict-mode `ElementResolutionError` and never mutates DOM ids).
    */
   async function attachFiles({
     files,
@@ -859,30 +864,103 @@ export function createHumanSession(page, { preset = 'default', telemetry = null,
     step = 'attachFiles',
     chooserTimeoutMs = 15_000,
   }) {
-    const countMatches = (sel) =>
+    const inspectMatches = (sel) =>
       page
         .evaluate((s) => {
-          let n = document.querySelectorAll(s).length;
-          if (n === 0) {
-            const wj = document.querySelector('wujie-app');
-            if (wj?.shadowRoot) n = wj.shadowRoot.querySelectorAll(s).length;
+          const isElVisible = (el) => {
+            if (!el) return false;
+            const r = el.getBoundingClientRect();
+            if (r.width <= 0 || r.height <= 0) return false;
+            for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
+              const st = window.getComputedStyle(cur);
+              if (st.display === 'none' || st.visibility === 'hidden') return false;
+            }
+            return true;
+          };
+          const collect = (root) =>
+            Array.from(root.querySelectorAll(s)).map((el, index) => {
+              const st = window.getComputedStyle(el);
+              const hiddenSelf = st.display === 'none' || st.visibility === 'hidden';
+              const rect = el.getBoundingClientRect();
+              const visible = !hiddenSelf && rect.width > 0 && rect.height > 0 && isElVisible(el);
+              const parent = el.parentElement;
+              const parentVisible = Boolean(parent && isElVisible(parent));
+              return {
+                index,
+                visible,
+                parentVisible,
+                disabled: Boolean(el.disabled),
+              };
+            });
+
+          const docMatches = collect(document);
+          if (docMatches.length > 0) return { root: 'document', matches: docMatches };
+          const wj = document.querySelector('wujie-app');
+          if (wj?.shadowRoot) {
+            const shadowMatches = collect(wj.shadowRoot);
+            if (shadowMatches.length > 0) return { root: 'wujie-shadow', matches: shadowMatches };
           }
-          return n;
+          return { root: 'none', matches: [] };
         }, sel)
-        .catch(() => 0);
+        .catch(() => ({ root: 'none', matches: [] }));
 
     const list = Array.isArray(files) ? files : [files];
-    for (const sel of readOnlyInputSelectors) {
-      const count = await countMatches(sel);
+    const payload = list.length === 1 ? list[0] : list;
+
+    const attachToSelectorIndex = async (sel, info) => {
+      const count = info.matches.length;
+      const bestIdx = pickBestFileInputIndex(info.matches);
       if (count === 1) {
-        await pause(550, 1200, `${step}(选文件前)`);
-        const payload = list.length === 1 ? list[0] : list;
         if (typeof page.locator === 'function') {
           await page.locator(sel).first().setInputFiles(payload);
         } else {
           await page.setInputFiles(sel, payload);
         }
         return { ok: true, via: `setInputFiles:${sel}` };
+      }
+      if (typeof page.locator === 'function') {
+        await page.locator(sel).nth(bestIdx).setInputFiles(payload);
+        return { ok: true, via: `setInputFiles:${sel}[${bestIdx}]` };
+      }
+      // Prefer read-only CDP DOM.setFileInputFiles when multiple inputs exist in document (avoids strict ElementResolutionError)
+      if (info.root === 'document' && typeof page.cdp === 'function') {
+        try {
+          const doc = await page.cdp('DOM.getDocument', { depth: 1, pierce: true });
+          const rootNodeId = doc?.root?.nodeId;
+          if (rootNodeId) {
+            const q = await page.cdp('DOM.querySelectorAll', { nodeId: rootNodeId, selector: sel });
+            const nodeIds = Array.isArray(q?.nodeIds) ? q.nodeIds : [];
+            const targetNodeId = nodeIds[bestIdx] ?? nodeIds[0];
+            if (targetNodeId) {
+              await page.cdp('DOM.setFileInputFiles', { nodeId: targetNodeId, files: list });
+              return { ok: true, via: `cdp_setFileInputFiles:${sel}[${bestIdx}]` };
+            }
+          }
+        } catch {
+          /* fall through to nth selector */
+        }
+      }
+      await page.setInputFiles(`${sel} >> nth=${bestIdx}`, payload);
+      return { ok: true, via: `setInputFiles:${sel}[${bestIdx}]` };
+    };
+
+    for (const sel of readOnlyInputSelectors) {
+      const info = await inspectMatches(sel);
+      if (info.matches.length === 1) {
+        await pause(550, 1200, `${step}(选文件前)`);
+        return attachToSelectorIndex(sel, info);
+      }
+      const isBareGeneric = sel.replace(/\s+/g, '').toLowerCase() === 'input[type="file"]';
+      const visibleEnabled = info.matches.filter((m) => !m.disabled && m.visible);
+      const hasSafeMultiBackend =
+        typeof page.locator === 'function' || (info.root === 'document' && typeof page.cdp === 'function');
+      if (!isBareGeneric && visibleEnabled.length === 1 && hasSafeMultiBackend) {
+        await pause(550, 1200, `${step}(选文件前)`);
+        try {
+          return await attachToSelectorIndex(sel, info);
+        } catch {
+          /* fall through to fileChooser_human_click or last-resort */
+        }
       }
     }
 
@@ -900,31 +978,23 @@ export function createHumanSession(page, { preset = 'default', telemetry = null,
         await clickBox(box, { kind: 'button' });
         const chooser = await chooserPromise;
         if (chooser) {
-          await chooser.setFiles(list.length === 1 ? list[0] : list);
+          await chooser.setFiles(payload);
           return { ok: true, via: 'fileChooser_human_click' };
         }
         // Only fall through to multi-input setInputFiles if we have a matching file input
         const hasFallbackInput = await Promise.all(
-          readOnlyInputSelectors.map((sel) => countMatches(sel)),
-        ).then((counts) => counts.some((c) => c > 0));
+          readOnlyInputSelectors.map((sel) => inspectMatches(sel)),
+        ).then((infos) => infos.some((i) => i.matches.length > 0));
         if (!hasFallbackInput && chooserErr) throw chooserErr;
       }
     }
 
-    // Last-resort: pick first matching file input via locator/nth selector without mutating DOM
+    // Last-resort: pick best visible/enabled file input without mutating DOM
     for (const sel of readOnlyInputSelectors) {
-      const count = await countMatches(sel);
-      if (count >= 1) {
+      const info = await inspectMatches(sel);
+      if (info.matches.length >= 1) {
         await pause(450, 950, `${step}(选文件前)`);
-        const payload = list.length === 1 ? list[0] : list;
-        if (typeof page.locator === 'function') {
-          await page.locator(sel).first().setInputFiles(payload);
-        } else if (count === 1) {
-          await page.setInputFiles(sel, payload);
-        } else {
-          await page.setInputFiles(`${sel} >> nth=0`, payload);
-        }
-        return { ok: true, via: `setInputFiles:${sel}[0]` };
+        return attachToSelectorIndex(sel, info);
       }
     }
 
