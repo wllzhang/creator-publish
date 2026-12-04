@@ -3,9 +3,10 @@
  *
  * Handles both 个人主页卡片 (3:4 vertical) and 分享卡片 (4:3 horizontal) cover slots
  * across Wujie shadowRoot / iframe and top-level document roots with:
- * - Explicit prior-modal dismissal wait between slots
+ * - Explicit prior-modal dismissal wait between slots (tolerant of transient evaluate errors, requiring stable close)
  * - Hover-reveal support + one controlled retry on opening the card editor
- * - Multi-root dialog detection across all upload trigger labels + dialog-scoped image <input type="file"> fallback
+ * - Multi-root dialog detection across all upload trigger labels + exact-index dialog-scoped image `<input type="file">` fallback
+ * - Escape + close-button cleanup on partial/stuck dialogs
  * - Structured non-fatal telemetry recording on failure (never silently swallowed)
  */
 import { evalAllRoots } from './ego_dom.mjs';
@@ -162,6 +163,17 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
     return Math.max(0, r.width) * Math.max(0, r.height);
   };
 
+  const hasMediaOrEdit = (el) =>
+    Boolean(
+      typeof el?.querySelector === 'function' &&
+        el.querySelector(
+          'img, canvas, video, .edit-btn, [class*="edit-btn"], [class*="edit-cover"], [class*="img-wrap"], [class*="cover-img"]',
+        ),
+    );
+
+  const isSubDecorationClass = (el) =>
+    /(?:^|\s|[-_])(tip|tips|desc|label|title|text|hint|badge|tag|icon)(?:$|\s|[-_])/i.test(String(el?.className || ''));
+
   const wrapSelectors = isVert
     ? ['.vertical-cover-wrap', '[class*="vertical-cover"]', '[class*="profile-cover"]']
     : [
@@ -202,7 +214,7 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
 
     let cardEl = null;
 
-    // 1. Slot-specific container selectors (skip hidden/zero-size/dialog elements)
+    // 1. Slot-specific container selectors (prefer card wrappers holding media/edit controls over inner tip/label children)
     for (const sel of wrapSelectors) {
       const matches = Array.from(root.querySelectorAll(sel)).filter((el) => {
         if (isInsideDialog(el) || !isVisible(el)) return false;
@@ -211,10 +223,15 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
         return !containsBothSlots(textOf(el));
       });
       if (matches.length) {
-        const leaf = matches.filter(
-          (a) => !matches.some((b) => b !== a && typeof a.contains === 'function' && a.contains(b)),
+        const nonDeco = matches.filter((el) => !isSubDecorationClass(el) || hasMediaOrEdit(el));
+        const base = nonDeco.length ? nonDeco : matches;
+        const mediaMatches = base.filter((el) => hasMediaOrEdit(el));
+        const ranked = mediaMatches.length ? mediaMatches : base;
+        // Prefer the smallest wrapper that still retains media/edit controls (avoids dropping parent wrap for a text child)
+        const leafRanked = ranked.filter(
+          (a) => !ranked.some((b) => b !== a && typeof a.contains === 'function' && a.contains(b)),
         );
-        const pool = leaf.length ? leaf : matches;
+        const pool = leafRanked.length ? leafRanked : ranked;
         pool.sort((a, b) => areaOf(a) - areaOf(b));
         cardEl = pool[0];
         break;
@@ -224,7 +241,9 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
     // 2. Generic cover-card containers matched by slot text (分享卡片/4:3 or 个人主页卡片/3:4)
     if (!cardEl) {
       const allCards = Array.from(
-        root.querySelectorAll('[class*="cover-wrap"], [class*="cover-card"], [class*="cover-item"], [class*="img-popover-wrap"]'),
+        root.querySelectorAll(
+          '[class*="cover-wrap"], [class*="cover-card"], [class*="cover-item"], [class*="img-popover-wrap"]',
+        ),
       ).filter((el) => {
         if (isInsideDialog(el) || !isVisible(el)) return false;
         const r = el.getBoundingClientRect();
@@ -238,7 +257,7 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
         return txt.includes(labelHint) || txt.includes(ratioHint);
       });
       if (textMatched.length) {
-        textMatched.sort((a, b) => areaOf(a) - areaOf(b));
+        textMatched.sort((a, b) => Number(hasMediaOrEdit(b)) - Number(hasMediaOrEdit(a)) || areaOf(a) - areaOf(b));
         cardEl = textMatched[0];
       } else {
         // Check label-anchored card containers when card wrapper does not use `cover-wrap` class
@@ -268,7 +287,7 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
               !containsBothSlots(txt) &&
               !txt.includes(otherLabelHint) &&
               !txt.includes(otherRatioHint) &&
-              cur.querySelector('img, .edit-btn, [class*="edit-btn"], [class*="img-wrap"], [class*="cover"]')
+              (hasMediaOrEdit(cur) || cur.querySelector('[class*="cover"]'))
             ) {
               cardEl = cur;
               break;
@@ -323,7 +342,7 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
       const vis = isVisible(el, true);
       const r = el.getBoundingClientRect();
       if (!vis || !r || r.width < 16 || r.height < 14) {
-        if (isEditClass || isEditText) hasHiddenEditBtn = true;
+        hasHiddenEditBtn = true;
         continue;
       }
       visibleEdits.push({
@@ -386,8 +405,8 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
 /**
  * Self-contained DOM callback for `evalAllRoots(page, inspectChannelsCoverDialogInRoots, cfg)`.
  * Inspects ALL roots (Wujie shadowRoot/iframe AND top-level document) for an active WeChat Channels
- * cover editor dialog, its upload trigger button, dialog-scoped image `<input type="file">`, and
- * confirm button.
+ * cover editor dialog, its upload trigger button, exact-index dialog-scoped image `<input type="file">`,
+ * confirm button, and close/cancel button.
  *
  * IMPORTANT: Must remain 100% self-contained (zero outer closure references).
  */
@@ -395,8 +414,11 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
   const UPLOAD_RE = /^(上传封面|更换封面|重新上传|本地上传|上传图片)$/;
   const STRICT_PORTAL_UPLOAD_RE = /^(上传封面|重新上传|本地上传|上传图片)$/;
   const CONFIRM_RE = /^(确认|确定|完成)$/;
+  const CANCEL_RE = /^(取消|关闭)$/;
+  // Aligned with card inspector selectors so main-form cover cards (including `img-popover-wrap`)
+  // are never mistaken for a portaled cover dialog.
   const MAIN_FORM_CARD_SEL =
-    '.vertical-cover-wrap, .horizon-cover-wrap, .horizontal-cover-wrap, [class*="vertical-cover"], [class*="horizon-cover"], [class*="horizontal-cover"], [class*="share-cover"]';
+    '.vertical-cover-wrap, .horizon-cover-wrap, .horizontal-cover-wrap, [class*="vertical-cover"], [class*="horizon-cover"], [class*="horizontal-cover"], [class*="share-cover"], [class*="cover-wrap"], [class*="cover-card"], [class*="cover-item"], [class*="img-popover-wrap"]';
   const MAIN_FORM_GUARD_SEL =
     'input[placeholder*="短标题"], .post-desc-box, .vertical-cover-wrap, .horizon-cover-wrap, .horizontal-cover-wrap';
 
@@ -429,10 +451,13 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
     if (name === 'document') return 3;
     return 2;
   };
-  const orderedRoots = Array.from(roots || [])
+  const rootList = Array.from(roots || []);
+  const orderedRoots = rootList
     .map((entry, index) => ({ entry, index, r: rootRank(entry?.name) }))
     .sort((a, b) => a.r - b.r || a.index - b.index)
     .map((x) => x.entry);
+  const docEntry = rootList.find((r) => r?.name === 'document') || null;
+  const shadowEntry = rootList.find((r) => r?.name === 'wujie-shadow') || null;
 
   const getStyle = (el) => {
     try {
@@ -504,7 +529,25 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
         btn?.getAttribute?.('aria-disabled') === 'true',
     );
 
-  const findUploadBtnIn = (scope, rootName, offsetX, offsetY, excludeCardWraps) => {
+  // Locate nearest overlay/modal-like ancestor (position: fixed or high z-index) excluding main form wrappers
+  const findOverlayAncestor = (el) => {
+    for (let cur = el?.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+      if (isDocRoot(cur) || String(cur.tagName || '').toUpperCase() === 'WUJIE-APP') break;
+      if (typeof cur.querySelector === 'function' && cur.querySelector(MAIN_FORM_GUARD_SEL)) break;
+      const st = getStyle(cur);
+      if (!st) continue;
+      const pos = String(st.position || '').toLowerCase();
+      const z = Number(st.zIndex);
+      const r = cur.getBoundingClientRect();
+      if (!r || r.width < 200 || r.height < 120) continue;
+      if (pos === 'fixed' || ((pos === 'absolute' || pos === 'sticky') && Number.isFinite(z) && z >= 100)) {
+        return cur;
+      }
+    }
+    return null;
+  };
+
+  const findUploadBtnIn = (scope, rootName, offsetX, offsetY, { excludeCardWraps = false, requireOverlay = false } = {}) => {
     if (!scope || typeof scope.querySelectorAll !== 'function') return null;
     const nodes = Array.from(
       scope.querySelectorAll('.crop-area .wrap, .cover-slider-wrap .wrap, button, label, a, [role="button"], div, span'),
@@ -521,8 +564,11 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
       if ((el.childElementCount || 0) > 3) continue;
       const t = compactOf(el);
       if (!UPLOAD_RE.test(t)) continue;
+      const overlay = requireOverlay ? findOverlayAncestor(el) : null;
+      if (requireOverlay && !overlay) continue;
       candidates.push({
         el,
+        overlay,
         text: t,
         area: r.width * r.height,
         children: el.childElementCount || 0,
@@ -532,9 +578,12 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
     candidates.sort((a, b) => a.area - b.area || a.children - b.children);
     const best = candidates[0];
     return {
-      ...toBox(best.el, offsetX, offsetY),
-      text: best.text,
-      root: rootName,
+      button: {
+        ...toBox(best.el, offsetX, offsetY),
+        text: best.text,
+        root: rootName,
+      },
+      overlay: best.overlay,
     };
   };
 
@@ -555,7 +604,9 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
     };
 
     // Priority 0: explicit `.cover-set-footer` confirm/primary button (never cancel or empty-text icon buttons)
-    for (const btn of Array.from(root.querySelectorAll('.cover-set-footer button.weui-desktop-btn_primary, .cover-set-footer button'))) {
+    for (const btn of Array.from(
+      root.querySelectorAll('.cover-set-footer button.weui-desktop-btn_primary, .cover-set-footer button'),
+    )) {
       const t = compactOf(btn);
       const isPrimary = /primary/i.test(String(btn.className || ''));
       if (CONFIRM_RE.test(t) || (isPrimary && !/取消|关闭|返回|上一步|删除/.test(t))) {
@@ -563,7 +614,7 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
       }
     }
 
-    // Priority 1: buttons inside detected cover dialog scopes
+    // Priority 1: buttons inside detected cover dialog scopes (never whole root!)
     for (const sc of scopes) {
       if (!sc || typeof sc.querySelectorAll !== 'function') continue;
       for (const btn of Array.from(
@@ -585,6 +636,45 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
       ...toBox(best.btn, offsetX, offsetY),
       text: best.text || '确认',
       disabled: best.disabled,
+      root: rootName,
+    };
+  };
+
+  const findCloseBtnIn = (scopes, rootName, offsetX, offsetY) => {
+    const candidates = [];
+    const seen = new Set();
+    for (const sc of scopes) {
+      if (!sc || typeof sc.querySelectorAll !== 'function') continue;
+      for (const el of Array.from(
+        sc.querySelectorAll(
+          '.weui-desktop-dialog__close-btn, [class*="close-btn"], [class*="dialog-close"], [aria-label="关闭"], button, [role="button"]',
+        ),
+      )) {
+        if (seen.has(el)) continue;
+        seen.add(el);
+        if (!isVisible(el) || isDisabledBtn(el)) continue;
+        const r = el.getBoundingClientRect();
+        if (!r || r.width < 12 || r.height < 12 || r.width > 200 || r.height > 80) continue;
+        const cls = String(el.className || '');
+        const aria = String(el.getAttribute?.('aria-label') || '').trim();
+        const t = compactOf(el);
+        const isExplicitClose =
+          /close-btn|dialog-close|weui-desktop-dialog__close/i.test(cls) || aria === '关闭' || t === '×' || t === '✕';
+        const isCancel = CANCEL_RE.test(t);
+        if (!isExplicitClose && !isCancel) continue;
+        candidates.push({
+          el,
+          priority: isExplicitClose ? 0 : 1,
+          text: t || aria || 'close',
+        });
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => a.priority - b.priority);
+    const best = candidates[0];
+    return {
+      ...toBox(best.el, offsetX, offsetY),
+      text: best.text,
       root: rootName,
     };
   };
@@ -622,7 +712,7 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
         visibleFooters.some((f) => typeof el.contains === 'function' && el.contains(f));
       if (hasCoverSub) return true;
 
-      if (findUploadBtnIn(el, name, offsetX, offsetY, false)) return true;
+      if (findUploadBtnIn(el, name, offsetX, offsetY, { excludeCardWraps: false })) return true;
 
       const txt = textOf(el);
       const hasCoverText = /封面|裁剪/.test(txt);
@@ -656,22 +746,31 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
     for (const el of visibleDialogContainers) pushScope(el);
     for (const el of visibleFooters) pushScope(el);
 
-    // 1. Upload trigger button (Pass 1: inside active dialog scopes; Pass 2: portal fallback excluding card wraps)
+    // 1. Upload trigger button (Pass 1: inside active dialog scopes; Pass 2: fixed/high-z portal overlay excluding card wraps)
     let uploadButton = null;
     for (const sc of dialogScopes) {
-      uploadButton = findUploadBtnIn(sc, name, offsetX, offsetY, false);
-      if (uploadButton) break;
+      const hit = findUploadBtnIn(sc, name, offsetX, offsetY, { excludeCardWraps: false });
+      if (hit?.button) {
+        uploadButton = hit.button;
+        break;
+      }
     }
 
     let portalOpen = false;
+    let portalScope = null;
     if (!uploadButton) {
-      const candidate = findUploadBtnIn(root, name, offsetX, offsetY, true);
-      if (candidate) {
-        if (STRICT_PORTAL_UPLOAD_RE.test(candidate.text)) {
-          uploadButton = candidate;
+      const hit = findUploadBtnIn(root, name, offsetX, offsetY, {
+        excludeCardWraps: true,
+        requireOverlay: dialogScopes.length === 0,
+      });
+      if (hit?.button) {
+        if (dialogScopes.length > 0) {
+          uploadButton = hit.button;
+        } else if (STRICT_PORTAL_UPLOAD_RE.test(hit.button.text) && hit.overlay) {
+          uploadButton = hit.button;
           portalOpen = true;
-        } else if (dialogScopes.length > 0) {
-          uploadButton = candidate;
+          portalScope = hit.overlay;
+          pushScope(portalScope);
         }
       }
     }
@@ -679,58 +778,124 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
     const rootOpen = dialogScopes.length > 0 || portalOpen;
     if (!rootOpen) continue;
 
-    // 2. Dialog-scoped image <input type="file"> fallback (zero DOM mutation)
+    // 2. Dialog-scoped image <input type="file"> fallback (zero DOM mutation, exact node index + root isolation).
+    // Only report attachable inputs for roots reachable by page.locator / setInputFiles (`document` & `wujie-shadow`);
+    // iframe roots still work via `uploadButton` + `waitForFileChooser`.
     let fileInput = null;
-    const matchedSelectors = [];
-    let matchedAccept = '';
-    const isInsideDialogScope = (inp) => {
-      if (dialogScopes.some((sc) => sc === inp || (typeof sc.contains === 'function' && sc.contains(inp)))) {
-        return true;
-      }
-      if (typeof inp?.closest === 'function') {
-        const dlg = inp.closest(
-          '.crop-area, .cover-slider-wrap, .weui-desktop-dialog, .weui-desktop-dialog__wrp, .finder-dialog, [role="dialog"], [class*="cover-dialog"], [class*="cover-modal"], [class*="cover-set"], [class*="dialog"], [class*="modal"]',
-        );
-        if (dlg && isVisible(dlg) && !dlg.querySelector?.(MAIN_FORM_GUARD_SEL)) return true;
-      }
-      return false;
-    };
-
-    for (const sel of fileInputSelectors) {
-      let nodes = [];
-      try {
-        nodes = Array.from(root.querySelectorAll(sel));
-      } catch {
-        continue;
-      }
-      const valid = nodes.find((inp) => {
-        if (inp.disabled || !isImageAccept(inp)) return false;
-        if (!isInsideDialogScope(inp)) return false;
-        const selfVis = isVisible(inp, true);
-        const parentVis = Boolean(inp.parentElement && isVisible(inp.parentElement));
-        const inVisScope = dialogScopes.some((sc) => typeof sc.contains === 'function' && sc.contains(inp));
-        return selfVis || parentVis || inVisScope;
-      });
-      if (valid) {
-        matchedSelectors.push(sel);
-        if (!matchedAccept) {
-          matchedAccept = String(valid.getAttribute?.('accept') ?? valid.accept ?? '');
+    const isAttachableRoot = name === 'document' || name === 'wujie-shadow';
+    if (isAttachableRoot) {
+      const isInsideDialogScope = (inp) => {
+        if (dialogScopes.some((sc) => sc === inp || (typeof sc.contains === 'function' && sc.contains(inp)))) {
+          return true;
         }
+        if (typeof inp?.closest === 'function') {
+          const dlg = inp.closest(
+            '.crop-area, .cover-slider-wrap, .weui-desktop-dialog, .weui-desktop-dialog__wrp, .finder-dialog, [role="dialog"], [class*="cover-dialog"], [class*="cover-modal"], [class*="cover-set"], [class*="dialog"], [class*="modal"]',
+          );
+          if (dlg && isVisible(dlg) && !dlg.querySelector?.(MAIN_FORM_GUARD_SEL)) return true;
+        }
+        return false;
+      };
+
+      const candidateInputs = [];
+      for (const sel of fileInputSelectors) {
+        let nodes = [];
+        try {
+          nodes = Array.from(root.querySelectorAll(sel));
+        } catch {
+          continue;
+        }
+        let foundIndex = -1;
+        let foundNode = null;
+        for (let idx = 0; idx < nodes.length; idx++) {
+          const inp = nodes[idx];
+          if (inp.disabled || !isImageAccept(inp)) continue;
+          if (!isInsideDialogScope(inp)) continue;
+          const selfVis = isVisible(inp, true);
+          const parentVis = Boolean(inp.parentElement && isVisible(inp.parentElement));
+          const inVisScope = dialogScopes.some((sc) => typeof sc.contains === 'function' && sc.contains(inp));
+          if (selfVis || parentVis || inVisScope) {
+            foundIndex = idx;
+            foundNode = inp;
+            break;
+          }
+        }
+        if (foundIndex === -1 || !foundNode) continue;
+
+        let docMatchCount = 0;
+        let shadowMatchCount = 0;
+        try {
+          docMatchCount = docEntry?.root?.querySelectorAll ? docEntry.root.querySelectorAll(sel).length : 0;
+        } catch {
+          docMatchCount = 0;
+        }
+        try {
+          shadowMatchCount = shadowEntry?.root?.querySelectorAll ? shadowEntry.root.querySelectorAll(sel).length : 0;
+        } catch {
+          shadowMatchCount = 0;
+        }
+
+        const otherRootMatches = name === 'wujie-shadow' ? docMatchCount : shadowMatchCount;
+        // For a portaled document dialog when wujie-shadow ALSO has hidden matches, compute exact
+        // CSS-piercing index relative to <wujie-app> host position in document.
+        let pierceIndex = foundIndex;
+        let pierceOrderKnown = true;
+        if (name === 'document' && shadowMatchCount > 0) {
+          const wjEl = docEntry?.root?.querySelector ? docEntry.root.querySelector('wujie-app') : null;
+          if (wjEl && typeof wjEl.compareDocumentPosition === 'function') {
+            const pos = wjEl.compareDocumentPosition(foundNode);
+            // Bit 4 (DOCUMENT_POSITION_FOLLOWING): foundNode comes after wujie-app in tree order
+            if (pos & 4) pierceIndex = foundIndex + shadowMatchCount;
+          } else {
+            pierceOrderKnown = false;
+          }
+        }
+
+        candidateInputs.push({
+          selector: sel,
+          scopedSelector: name === 'wujie-shadow' && docMatchCount > 0 ? `wujie-app ${sel}` : sel,
+          index: foundIndex,
+          pierceIndex,
+          pierceOrderKnown,
+          matchCount: nodes.length,
+          docMatchCount,
+          shadowMatchCount,
+          otherRootMatches,
+          accept: String(foundNode.getAttribute?.('accept') ?? foundNode.accept ?? ''),
+        });
+      }
+
+      // Rank candidates:
+      // 1) Zero matches in the other root (no cross-root collision)
+      // 2) Unique match in this root (matchCount === 1)
+      // 3) Known pierce order when document collides with wujie-shadow
+      candidateInputs.sort(
+        (a, b) =>
+          Number(a.otherRootMatches > 0) - Number(b.otherRootMatches > 0) ||
+          Number(a.matchCount > 1) - Number(b.matchCount > 1) ||
+          Number(!a.pierceOrderKnown) - Number(!b.pierceOrderKnown),
+      );
+      const bestInput = candidateInputs.find((c) => c.otherRootMatches === 0 || name === 'wujie-shadow' || c.pierceOrderKnown);
+      if (bestInput) {
+        fileInput = {
+          selector: bestInput.selector,
+          scopedSelector: bestInput.scopedSelector,
+          selectors: candidateInputs.filter((c) => c.otherRootMatches === 0).map((c) => c.selector),
+          index: bestInput.index,
+          pierceIndex: bestInput.pierceIndex,
+          matchCount: bestInput.matchCount,
+          docMatchCount: bestInput.docMatchCount,
+          shadowMatchCount: bestInput.shadowMatchCount,
+          root: name,
+          accept: bestInput.accept,
+          attachable: true,
+        };
       }
     }
 
-    if (matchedSelectors.length > 0) {
-      fileInput = {
-        selector: matchedSelectors[0],
-        selectors: matchedSelectors,
-        root: name,
-        accept: matchedAccept,
-      };
-    }
-
-    // 3. Confirm button inside cover dialog
-    const confirmScopes = dialogScopes.length > 0 ? dialogScopes : portalOpen ? [root] : [];
-    const confirmButton = findConfirmBtnIn(confirmScopes, root, name, offsetX, offsetY);
+    // 3. Confirm button & close/cancel button scoped strictly inside detected dialog/overlay scopes
+    const confirmButton = findConfirmBtnIn(dialogScopes, root, name, offsetX, offsetY);
+    const closeButton = findCloseBtnIn(dialogScopes, name, offsetX, offsetY);
 
     const result = {
       open: true,
@@ -738,6 +903,7 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
       uploadButton,
       fileInput,
       confirmButton,
+      closeButton,
       scopeCount: dialogScopes.length,
     };
 
@@ -756,6 +922,7 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
       uploadButton: null,
       fileInput: null,
       confirmButton: null,
+      closeButton: null,
       scopeCount: 0,
     }
   );
@@ -764,6 +931,9 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
 /**
  * Wait until any WeChat Channels cover editor dialog (`.cover-set-footer` / `.crop-area` / visible cover dialog)
  * is completely closed/unmounted across ALL roots.
+ *
+ * Treats transient evaluate errors (e.g. Wujie re-render) as unknown rather than closed,
+ * and requires `requiredClosedStreak` consecutive closed readings (default 2) before returning `closed: true`.
  */
 export async function waitChannelsCoverDialogClosed(
   page,
@@ -771,6 +941,8 @@ export async function waitChannelsCoverDialogClosed(
   {
     maxTicks = 16,
     pollPauseMs = [380, 620],
+    confirmClosePauseMs = [120, 220],
+    requiredClosedStreak = 2,
     initialPause = false,
     initialPauseMs = [450, 750],
     label = '',
@@ -780,18 +952,155 @@ export async function waitChannelsCoverDialogClosed(
   if (initialPause) {
     await human.pause(initialPauseMs[0], initialPauseMs[1], label);
   }
+  const streakNeeded = Math.max(1, Number(requiredClosedStreak) || 1);
+  let closedStreak = 0;
   for (let tick = 0; tick <= maxTicks; tick++) {
-    const st = await evalRoots(page, inspectChannelsCoverDialogInRoots, {
-      fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS,
-    }).catch(() => ({ open: false }));
-    if (!st?.open) {
-      return { closed: true, ticks: tick };
+    let st = null;
+    try {
+      st = await evalRoots(page, inspectChannelsCoverDialogInRoots, {
+        fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS,
+      });
+    } catch {
+      st = { open: true, transientError: true };
     }
+    if (st && st.open === false) {
+      closedStreak++;
+      if (closedStreak >= streakNeeded) {
+        return { closed: true, ticks: tick };
+      }
+      if (tick < maxTicks) {
+        await human.pause(confirmClosePauseMs[0], confirmClosePauseMs[1]);
+      }
+      continue;
+    }
+    closedStreak = 0;
     if (tick < maxTicks) {
       await human.pause(pollPauseMs[0], pollPauseMs[1]);
     }
   }
   return { closed: false, ticks: maxTicks };
+}
+
+/**
+ * Dismiss an open/stuck cover dialog cleanly: press Escape first, and if still open
+ * fall back to clicking the dialog's visible close (`×`) / `取消` button.
+ */
+export async function dismissChannelsCoverDialog(
+  page,
+  human,
+  {
+    maxTicks = 8,
+    pollPauseMs = [380, 620],
+    confirmClosePauseMs = [120, 220],
+    requiredClosedStreak = 2,
+    evalRoots = evalAllRoots,
+    step = 'wxch_cover_dismiss',
+  } = {},
+) {
+  await human.pressKey('Escape');
+  const afterEsc = await waitChannelsCoverDialogClosed(page, human, {
+    maxTicks: Math.min(4, maxTicks),
+    pollPauseMs,
+    confirmClosePauseMs,
+    requiredClosedStreak,
+    initialPause: true,
+    initialPauseMs: [300, 500],
+    evalRoots,
+  });
+  if (afterEsc.closed) return { closed: true, via: 'escape' };
+
+  // Second step: human-click the dialog's visible close (`×`) or `取消` button
+  const clickedClose = await human.clickWithScroll(
+    () =>
+      evalRoots(page, inspectChannelsCoverDialogInRoots, {
+        fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS,
+      })
+        .then((st) => st?.closeButton || null)
+        .catch(() => null),
+    { kind: 'button', step },
+  );
+  if (clickedClose?.ok) {
+    const afterCloseBtn = await waitChannelsCoverDialogClosed(page, human, {
+      maxTicks,
+      pollPauseMs,
+      confirmClosePauseMs,
+      requiredClosedStreak,
+      initialPause: true,
+      initialPauseMs: [300, 500],
+      evalRoots,
+    });
+    if (afterCloseBtn.closed) return { closed: true, via: 'close_button' };
+  }
+
+  return { closed: false, via: 'failed' };
+}
+
+/**
+ * Zero-DOM-mutation attachment to the exact verified dialog-scoped `<input type="file">`.
+ * Guarantees we never mis-target a hidden previous-slot (`v-show`) dialog or the wrong root.
+ */
+async function attachVerifiedDialogFileInput(page, human, inputInfo, filePath, step) {
+  if (!inputInfo?.attachable || !inputInfo.selector) {
+    return { ok: false, reason: 'unattachable_input' };
+  }
+
+  const uniqueInRoot = inputInfo.matchCount === 1;
+  const crossRootClean =
+    (inputInfo.root === 'wujie-shadow' && inputInfo.docMatchCount === 0) ||
+    (inputInfo.root === 'document' && inputInfo.shadowMatchCount === 0);
+
+  // Fast clean path: unique single match with zero cross-root collision -> delegate to human.attachFiles
+  if (uniqueInRoot && crossRootClean && typeof human.attachFiles === 'function') {
+    const cleanSelectors =
+      Array.isArray(inputInfo.selectors) && inputInfo.selectors.length > 0
+        ? [inputInfo.selector, ...inputInfo.selectors.filter((s) => s !== inputInfo.selector)]
+        : [inputInfo.selector];
+    return human.attachFiles({
+      files: filePath,
+      readOnlyInputSelectors: cleanSelectors,
+      step,
+    });
+  }
+
+  // Exact-node targeting (handles hidden `v-show` duplicate dialogs and cross-root isolation)
+  const targetSelector = inputInfo.scopedSelector || inputInfo.selector;
+  const locatorIndex =
+    inputInfo.root === 'document' && inputInfo.shadowMatchCount > 0
+      ? inputInfo.pierceIndex
+      : inputInfo.index;
+
+  await human.pause(350, 750, `${step}(选文件前)`);
+
+  if (typeof page.locator === 'function') {
+    await page.locator(targetSelector).nth(locatorIndex).setInputFiles(filePath);
+    return { ok: true, via: `setInputFiles:${targetSelector}[${locatorIndex}]` };
+  }
+
+  if (inputInfo.root === 'document' && typeof page.cdp === 'function') {
+    try {
+      const doc = await page.cdp('DOM.getDocument', { depth: 1, pierce: true });
+      const rootNodeId = doc?.root?.nodeId;
+      if (rootNodeId) {
+        // CDP DOM.querySelectorAll searches light DOM (document) only -> use root-local `inputInfo.index`
+        const q = await page.cdp('DOM.querySelectorAll', { nodeId: rootNodeId, selector: inputInfo.selector });
+        const nodeIds = Array.isArray(q?.nodeIds) ? q.nodeIds : [];
+        const targetNodeId = nodeIds[inputInfo.index];
+        if (targetNodeId) {
+          await page.cdp('DOM.setFileInputFiles', { nodeId: targetNodeId, files: [filePath] });
+          return { ok: true, via: `cdp_setFileInputFiles:${inputInfo.selector}[${inputInfo.index}]` };
+        }
+      }
+    } catch {
+      /* fall through to setInputFiles with nth */
+    }
+  }
+
+  if (typeof page.setInputFiles === 'function') {
+    await page.setInputFiles(`${targetSelector} >> nth=${locatorIndex}`, filePath);
+    return { ok: true, via: `setInputFiles:${targetSelector}[${locatorIndex}]` };
+  }
+
+  return { ok: false, reason: 'no_set_input_files_backend' };
 }
 
 /**
@@ -820,6 +1129,8 @@ export async function uploadSingleChannelsCoverSlot(
     confirmSettlePauseMs = [700, 1200],
     closeMaxTicks = 16,
     closePollPauseMs = [380, 620],
+    confirmClosePauseMs = [120, 220],
+    requiredClosedStreak = 2,
   } = {},
 ) {
   const meta = getChannelsCoverSlotMeta(slotKind);
@@ -830,6 +1141,14 @@ export async function uploadSingleChannelsCoverSlot(
     evalRoots(page, inspectChannelsCoverDialogInRoots, {
       fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS,
     });
+
+  const closeWaitOpts = {
+    maxTicks: closeMaxTicks,
+    pollPauseMs: closePollPauseMs,
+    confirmClosePauseMs,
+    requiredClosedStreak,
+    evalRoots,
+  };
 
   const recordFailure = (reason, detail = '') => {
     const suffix = detail ? `（${detail}）` : '';
@@ -846,21 +1165,16 @@ export async function uploadSingleChannelsCoverSlot(
 
   // 0. Ensure any previous cover modal is completely closed before interacting with this slot
   const preClosed = await waitChannelsCoverDialogClosed(page, human, {
-    maxTicks: closeMaxTicks,
-    pollPauseMs: closePollPauseMs,
+    ...closeWaitOpts,
     initialPause: false,
-    evalRoots,
   });
   if (!preClosed.closed) {
-    await human.pressKey('Escape');
-    const escapedPre = await waitChannelsCoverDialogClosed(page, human, {
-      maxTicks: Math.min(6, closeMaxTicks),
-      pollPauseMs: closePollPauseMs,
-      initialPause: true,
-      initialPauseMs: [350, 550],
-      evalRoots,
+    const dismissed = await dismissChannelsCoverDialog(page, human, {
+      ...closeWaitOpts,
+      maxTicks: Math.min(8, closeMaxTicks),
+      step: `wxch_cover_dismiss_prior_${meta.slotKind}`,
     });
-    if (!escapedPre.closed) {
+    if (!dismissed.closed) {
       return recordFailure('prior_modal_not_closed', '上一封面弹窗未能关闭');
     }
   }
@@ -879,6 +1193,9 @@ export async function uploadSingleChannelsCoverSlot(
   if (!readyCard || !(readyCard.editBox || readyCard.previewBox || readyCard.cardBox)) {
     console.warn(`[wxch] 未找到${labelHint}(${ratioHint})封面编辑入口`);
     return recordFailure('card_not_found', `未找到${labelHint}(${ratioHint})封面卡片`);
+  }
+  if (readyCard.generating) {
+    console.warn(`[wxch] ${labelHint}(${ratioHint})封面卡片等待 ${cardWaitTicks} 次后仍显示「生成中」，将继续尝试打开编辑弹窗`);
   }
 
   // 2. Open cover editor modal with hover-reveal + controlled retry
@@ -960,10 +1277,20 @@ export async function uploadSingleChannelsCoverSlot(
     if (targetInViewport) {
       await human.clickBox(clickTarget, { kind: 'button' });
     } else {
-      const clicked = await human.clickWithScroll(() => Promise.resolve(clickTarget), {
-        kind: 'button',
-        step: `wxch_open_cover_${meta.slotKind}`,
-      });
+      // Live coordinate re-query so scrollToBox reads fresh post-scroll boxes rather than stale coordinates
+      const clicked = await human.clickWithScroll(
+        () =>
+          inspectCard().then((c) => {
+            if (!c) return null;
+            if (targetKind === 'edit') return c.editBox || c.previewBox || c.cardBox || null;
+            if (targetKind === 'preview') return c.previewBox || c.cardBox || c.editBox || null;
+            return c.cardBox || c.previewBox || c.editBox || null;
+          }),
+        {
+          kind: 'button',
+          step: `wxch_open_cover_${meta.slotKind}`,
+        },
+      );
       if (!clicked.ok) {
         if (attempt < openMaxAttempts) {
           await human.pause(retryPauseMs[0], retryPauseMs[1]);
@@ -973,14 +1300,14 @@ export async function uploadSingleChannelsCoverSlot(
       }
     }
 
-    // Poll across ALL roots for cover editor upload trigger or dialog-scoped image <input type="file">
+    // Poll across ALL roots for cover editor upload trigger or attachable dialog-scoped image <input type="file">
     let sawDialogOpen = false;
     dialogState = null;
     for (let i = 0; i < dialogWaitTicks; i++) {
       await human.pause(dialogPollPauseMs[0], dialogPollPauseMs[1]);
       const st = await inspectDialog().catch(() => null);
       if (st?.open) sawDialogOpen = true;
-      if (st?.uploadButton || st?.fileInput) {
+      if (st?.uploadButton || st?.fileInput?.attachable) {
         dialogState = st;
         break;
       }
@@ -989,19 +1316,16 @@ export async function uploadSingleChannelsCoverSlot(
       }
     }
 
-    if (dialogState?.uploadButton || dialogState?.fileInput) {
+    if (dialogState?.uploadButton || dialogState?.fileInput?.attachable) {
       break;
     }
 
     // Clean up any half-open dialog before retry or exit
     if (sawDialogOpen) {
-      await human.pressKey('Escape');
-      await waitChannelsCoverDialogClosed(page, human, {
+      await dismissChannelsCoverDialog(page, human, {
+        ...closeWaitOpts,
         maxTicks: Math.min(8, closeMaxTicks),
-        pollPauseMs: closePollPauseMs,
-        initialPause: true,
-        initialPauseMs: [350, 550],
-        evalRoots,
+        step: `wxch_cover_dismiss_partial_${meta.slotKind}`,
       });
     }
 
@@ -1013,7 +1337,7 @@ export async function uploadSingleChannelsCoverSlot(
     }
   }
 
-  if (!dialogState?.uploadButton && !dialogState?.fileInput) {
+  if (!dialogState?.uploadButton && !dialogState?.fileInput?.attachable) {
     console.warn(`[wxch] ${labelHint}封面弹窗未出现「上传封面」入口`);
     return recordFailure(
       'upload_trigger_not_found',
@@ -1021,9 +1345,11 @@ export async function uploadSingleChannelsCoverSlot(
     );
   }
 
-  // 3. Attach cover file: prefer humanized button click + waitForFileChooser, fallback to dialog-scoped <input type="file">
+  // 3. Attach cover file: prefer humanized button click + waitForFileChooser,
+  //    fallback to verified exact-node dialog-scoped <input type="file"> only if chooser was NOT obtained
   let attached = false;
   let attachVia = null;
+  let chooserObtained = false;
 
   if (dialogState.uploadButton) {
     let chooserErr = null;
@@ -1037,6 +1363,7 @@ export async function uploadSingleChannelsCoverSlot(
       await human.clickBox(dialogState.uploadButton, { kind: 'button' });
       const chooser = await chooserPromise;
       if (chooser) {
+        chooserObtained = true;
         await chooser.setFiles(filePath);
         attached = true;
         attachVia = `fileChooser:${dialogState.uploadButton.text}`;
@@ -1048,18 +1375,20 @@ export async function uploadSingleChannelsCoverSlot(
     }
   }
 
-  if (!attached) {
-    const postClickDialog = dialogState.fileInput
+  if (!attached && !chooserObtained) {
+    const postClickDialog = dialogState.fileInput?.attachable
       ? dialogState
       : await inspectDialog().catch(() => null);
     const inputInfo = postClickDialog?.fileInput;
-    if (inputInfo?.selectors?.length) {
+    if (inputInfo?.attachable) {
       try {
-        const res = await human.attachFiles({
-          files: filePath,
-          readOnlyInputSelectors: inputInfo.selectors,
-          step: `wxch_cover_input_${meta.slotKind}`,
-        });
+        const res = await attachVerifiedDialogFileInput(
+          page,
+          human,
+          inputInfo,
+          filePath,
+          `wxch_cover_input_${meta.slotKind}`,
+        );
         if (res?.ok) {
           attached = true;
           attachVia = res.via || `setInputFiles:${inputInfo.selector}`;
@@ -1071,13 +1400,10 @@ export async function uploadSingleChannelsCoverSlot(
   }
 
   if (!attached) {
-    await human.pressKey('Escape');
-    await waitChannelsCoverDialogClosed(page, human, {
+    await dismissChannelsCoverDialog(page, human, {
+      ...closeWaitOpts,
       maxTicks: Math.min(8, closeMaxTicks),
-      pollPauseMs: closePollPauseMs,
-      initialPause: true,
-      initialPauseMs: [350, 550],
-      evalRoots,
+      step: `wxch_cover_dismiss_attach_${meta.slotKind}`,
     });
     return recordFailure('file_attach_failed', `${labelHint}(${ratioHint})封面文件挂载失败`);
   }
@@ -1103,35 +1429,27 @@ export async function uploadSingleChannelsCoverSlot(
   );
 
   if (!confirmed.ok) {
-    await human.pressKey('Escape');
-    await waitChannelsCoverDialogClosed(page, human, {
+    await dismissChannelsCoverDialog(page, human, {
+      ...closeWaitOpts,
       maxTicks: Math.min(8, closeMaxTicks),
-      pollPauseMs: closePollPauseMs,
-      initialPause: true,
-      initialPauseMs: [350, 550],
-      evalRoots,
+      step: `wxch_cover_dismiss_confirm_${meta.slotKind}`,
     });
     return recordFailure('confirm_button_not_found', `${labelHint}(${ratioHint})封面弹窗未找到可用确认按钮`);
   }
 
-  // 5. Explicitly wait until the cover editor dialog finishes closing/unmounting
+  // 5. Explicitly wait until the cover editor dialog finishes closing/unmounting (2 consecutive closed reads)
   const closedAfterConfirm = await waitChannelsCoverDialogClosed(page, human, {
-    maxTicks: closeMaxTicks,
-    pollPauseMs: closePollPauseMs,
+    ...closeWaitOpts,
     initialPause: true,
     initialPauseMs: confirmSettlePauseMs,
     label: `${labelHint}封面确认后`,
-    evalRoots,
   });
 
   if (!closedAfterConfirm.closed) {
-    await human.pressKey('Escape');
-    await waitChannelsCoverDialogClosed(page, human, {
+    await dismissChannelsCoverDialog(page, human, {
+      ...closeWaitOpts,
       maxTicks: Math.min(6, closeMaxTicks),
-      pollPauseMs: closePollPauseMs,
-      initialPause: true,
-      initialPauseMs: [350, 550],
-      evalRoots,
+      step: `wxch_cover_dismiss_stuck_${meta.slotKind}`,
     });
     return recordFailure('confirm_modal_not_closed', `${labelHint}(${ratioHint})确认后封面弹窗未关闭`);
   }
@@ -1177,13 +1495,7 @@ export async function uploadChannelsCovers(
   }
 
   if (vertical && horizontal) {
-    // Double-check prior modal is completely gone before touching the 4:3 share card
-    await waitChannelsCoverDialogClosed(page, human, {
-      maxTicks: slotOpts.closeMaxTicks ?? 16,
-      pollPauseMs: slotOpts.closePollPauseMs ?? [380, 620],
-      initialPause: false,
-      evalRoots: slotOpts.evalRoots ?? evalAllRoots,
-    });
+    // Brief natural settle pause; slot #2's pre-check enforces full modal dismissal & recovery
     await human.pause(betweenSlotsPauseMs[0], betweenSlotsPauseMs[1]);
   }
 

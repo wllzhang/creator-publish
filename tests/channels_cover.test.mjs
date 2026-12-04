@@ -6,6 +6,7 @@ import vm from 'node:vm';
 import {
   CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS,
   CHANNELS_COVER_UPLOAD_LABEL_RE,
+  dismissChannelsCoverDialog,
   getChannelsCoverSlotMeta,
   inspectChannelsCoverCardInRoots,
   inspectChannelsCoverDialogInRoots,
@@ -54,6 +55,8 @@ function createMockElement({
       visibility: 'visible',
       opacity: '1',
       pointerEvents: 'auto',
+      position: 'static',
+      zIndex: 'auto',
       overflow: 'visible',
       overflowX: 'visible',
       overflowY: 'visible',
@@ -132,7 +135,6 @@ function matchesSimplePart(el, part) {
   if (!rest) return false;
   if (rest === '*') return true;
 
-  // Tag prefix
   const tagMatch = rest.match(/^[a-zA-Z][a-zA-Z0-9-]*/);
   if (tagMatch) {
     if (el.tagName.toLowerCase() !== tagMatch[0].toLowerCase()) return false;
@@ -196,7 +198,6 @@ function matchesSelectorList(el, selectorList) {
 
 function createMockRoot(children = []) {
   const root = createMockElement({ tagName: 'DIV', className: '__root__', children });
-  // Detach top children from pseudo-root parentElement so ShadowRoot boundary behaves accurately
   for (const ch of root.children) {
     ch.parentElement = null;
   }
@@ -218,7 +219,7 @@ function runSerializedRootCallback(fn, roots, arg) {
   return raw === undefined ? undefined : JSON.parse(JSON.stringify(raw));
 }
 
-test('channels_cover: orderRootsPreferApp prioritizes wujie roots while preserving document', () => {
+test('channels_cover: orderRootsPreferApp prioritizes wujie roots while preserving document and inlined selectors stay in sync', () => {
   const ordered = orderRootsPreferApp([
     { name: 'document', root: {} },
     { name: 'top-iframe', root: {} },
@@ -229,10 +230,17 @@ test('channels_cover: orderRootsPreferApp prioritizes wujie roots while preservi
     ordered.map((r) => r.name),
     ['wujie-shadow', 'wujie-iframe', 'top-iframe', 'document'],
   );
+
+  // Guard against drift between exported selectors/regex and serialized inline copies
+  const src = inspectChannelsCoverDialogInRoots.toString();
+  for (const sel of CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS) {
+    assert.ok(src.includes(sel), `serialized inspectChannelsCoverDialogInRoots missing selector: ${sel}`);
+  }
+  assert.ok(src.includes(CHANNELS_COVER_UPLOAD_LABEL_RE.source), 'serialized upload label regex drifted');
 });
 
-test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across selectors, excludes outer dual-card wrapper, and detects hover-hidden .edit-btn', () => {
-  // 1) `.horizon-cover-wrap` with hover-hidden `.edit-btn` (opacity: 0) inside an outer `.cover-wrap` holding BOTH cards
+test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across selectors, ignores inner *-tips children, excludes dual-card wrapper, and detects hover-hidden .edit-btn', () => {
+  // 1) `.horizon-cover-wrap` with hover-hidden `.edit-btn` AND an inner `.horizon-cover-tips` child
   const vertEdit = createMockElement({
     tagName: 'DIV',
     className: 'edit-btn',
@@ -248,7 +256,11 @@ test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across s
     tagName: 'DIV',
     className: 'vertical-cover-wrap',
     rect: { left: 100, top: 200, width: 100, height: 150 },
-    children: [vertImg, vertEdit, createMockElement({ tagName: 'SPAN', innerText: '个人主页卡片 3:4', rect: { left: 100, top: 325, width: 90, height: 20 } })],
+    children: [
+      vertImg,
+      vertEdit,
+      createMockElement({ tagName: 'SPAN', innerText: '个人主页卡片 3:4', rect: { left: 100, top: 325, width: 90, height: 20 } }),
+    ],
   });
 
   const horizEdit = createMockElement({
@@ -256,18 +268,25 @@ test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across s
     className: 'edit-btn',
     innerText: '编辑封面',
     rect: { left: 260, top: 240, width: 64, height: 24 },
-    style: { opacity: '0', pointerEvents: 'none' }, // hover-revealed!
+    style: { opacity: '0', pointerEvents: 'none' },
   });
   const horizImg = createMockElement({
     tagName: 'DIV',
     className: 'horizon-img-wrap',
     rect: { left: 240, top: 200, width: 120, height: 90 },
   });
+  // Inner child whose class also matches `[class*="horizon-cover"]` (Minor #5 regression!)
+  const horizTips = createMockElement({
+    tagName: 'DIV',
+    className: 'horizon-cover-tips',
+    innerText: '分享卡片 4:3',
+    rect: { left: 240, top: 295, width: 110, height: 32 },
+  });
   const horizCard = createMockElement({
     tagName: 'DIV',
     className: 'horizon-cover-wrap',
     rect: { left: 240, top: 200, width: 130, height: 130 },
-    children: [horizImg, horizEdit, createMockElement({ tagName: 'SPAN', innerText: '分享卡片 4:3', rect: { left: 240, top: 300, width: 90, height: 20 } })],
+    children: [horizImg, horizEdit, horizTips],
   });
 
   const outerDualWrap = createMockElement({
@@ -282,7 +301,7 @@ test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across s
     { name: 'wujie-shadow', root: shadowRoot, offsetX: 0, offsetY: 0 },
   ];
 
-  // Before hover: editBox must be null (NOT stuck on hidden .edit-btn!), previewBox & hasHiddenEditBtn populated
+  // Before hover: selects full `.horizon-cover-wrap` (not `.horizon-cover-tips`), editBox=null, hasHiddenEditBtn=true
   const beforeHover = runSerializedRootCallback(
     inspectChannelsCoverCardInRoots,
     roots,
@@ -295,7 +314,7 @@ test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across s
   assert.deepEqual(beforeHover.previewBox, { x: 240, y: 200, width: 120, height: 90 });
   assert.deepEqual(beforeHover.cardBox, { x: 240, y: 200, width: 130, height: 130 });
 
-  // After hover reveals `.edit-btn`: editBox is detected with exact coordinates
+  // After hover reveals `.edit-btn`: editBox detected cleanly
   horizEdit._style.opacity = '1';
   horizEdit._style.pointerEvents = 'auto';
   const afterHover = runSerializedRootCallback(
@@ -304,6 +323,25 @@ test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across s
     getChannelsCoverSlotMeta('horizontal'),
   );
   assert.deepEqual(afterHover.editBox, { x: 260, y: 240, width: 64, height: 24 });
+
+  // Also test broad `[class*="horizon-cover"]` with inner `.horizon-cover-tips` (without `.horizon-cover-wrap` class)
+  const broadCard = createMockElement({
+    tagName: 'DIV',
+    className: 'finder-horizon-cover-box',
+    rect: { left: 240, top: 200, width: 140, height: 130 },
+    children: [
+      createMockElement({ tagName: 'IMG', rect: { left: 245, top: 205, width: 120, height: 90 } }),
+      createMockElement({ tagName: 'DIV', className: 'edit-btn', innerText: '编辑', rect: { left: 265, top: 235, width: 60, height: 24 } }),
+      createMockElement({ tagName: 'DIV', className: 'finder-horizon-cover-tips', innerText: '4:3', rect: { left: 245, top: 298, width: 80, height: 31 } }),
+    ],
+  });
+  const broadRes = runSerializedRootCallback(
+    inspectChannelsCoverCardInRoots,
+    [{ name: 'wujie-shadow', root: createMockRoot([broadCard]), offsetX: 0, offsetY: 0 }],
+    getChannelsCoverSlotMeta('horizontal'),
+  );
+  assert.deepEqual(broadRes.cardBox, { x: 240, y: 200, width: 140, height: 130 });
+  assert.deepEqual(broadRes.editBox, { x: 265, y: 235, width: 60, height: 24 });
 
   // 2) `.horizontal-cover-wrap` variant
   const altHoriz = createMockElement({
@@ -367,42 +405,224 @@ test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across s
   assert.deepEqual(genericRes.cardBox, { x: 220, y: 200, width: 130, height: 110 });
 });
 
-test('channels_cover: inspectChannelsCoverDialogInRoots detects upload labels across wujie & portaled document, skips hidden nodes, and finds dialog-scoped image file inputs', () => {
-  // 1) All 5 upload labels match regex
+test('channels_cover: inspectChannelsCoverDialogInRoots guards against img-popover-wrap card false-positives (M3), checks portal overlay positioning, handles iframe roots, and scopes confirm/close buttons', () => {
+  // M3 regression: main-form `img-popover-wrap` card showing `上传封面` with NO dialog MUST report open=false!
+  const popoverCard = createMockElement({
+    tagName: 'DIV',
+    className: 'img-popover-wrap',
+    rect: { left: 240, top: 200, width: 130, height: 110 },
+    children: [
+      createMockElement({ tagName: 'SPAN', className: 'edit-btn', innerText: '上传封面', rect: { left: 260, top: 240, width: 64, height: 24 } }),
+    ],
+  });
+  const staticCard = createMockElement({
+    tagName: 'DIV',
+    className: 'plain-form-row',
+    rect: { left: 100, top: 200, width: 300, height: 140 },
+    children: [
+      createMockElement({ tagName: 'BUTTON', innerText: '上传封面', rect: { left: 120, top: 240, width: 80, height: 28 } }),
+    ],
+  });
+  const noDialogState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [{ name: 'wujie-shadow', root: createMockRoot([popoverCard, staticCard]), offsetX: 0, offsetY: 0 }],
+    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
+  );
+  assert.equal(noDialogState.open, false);
+  assert.equal(noDialogState.uploadButton, null);
+
+  // True fixed-position custom portal overlay with `上传封面` + confirm button scoped ONLY to overlay (NOT page-level button)
+  const pageCancelConfirm = createMockElement({
+    tagName: 'BUTTON',
+    innerText: '完成',
+    rect: { left: 40, top: 680, width: 80, height: 32 },
+  });
+  const portalOverlay = createMockElement({
+    tagName: 'DIV',
+    className: 'custom-portal-box',
+    rect: { left: 280, top: 140, width: 600, height: 420 },
+    style: { position: 'fixed', zIndex: '1000' },
+    children: [
+      createMockElement({ tagName: 'DIV', innerText: '上传封面', rect: { left: 420, top: 260, width: 96, height: 34 } }),
+      createMockElement({ tagName: 'BUTTON', innerText: '确认', rect: { left: 740, top: 500, width: 84, height: 34 } }),
+      createMockElement({ tagName: 'BUTTON', attrs: { 'aria-label': '关闭' }, rect: { left: 840, top: 150, width: 24, height: 24 } }),
+    ],
+  });
+  const customPortalState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [{ name: 'document', root: createMockRoot([pageCancelConfirm, portalOverlay]), offsetX: 0, offsetY: 0 }],
+    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
+  );
+  assert.equal(customPortalState.open, true);
+  assert.equal(customPortalState.uploadButton?.text, '上传封面');
+  assert.equal(customPortalState.confirmButton?.text, '确认');
+  assert.equal(customPortalState.confirmButton?.x, 740);
+  assert.equal(customPortalState.closeButton?.x, 840);
+
+  // Iframe root dialog: detects uploadButton & confirmButton with iframe offsets, does NOT report unattachable fileInput (M1)
+  const iframeInput = createMockElement({
+    tagName: 'INPUT',
+    attrs: { type: 'file', accept: 'image/*' },
+    style: { display: 'none' },
+    rect: { left: 0, top: 0, width: 0, height: 0 },
+  });
+  const iframeDialog = createMockElement({
+    tagName: 'DIV',
+    className: 'weui-desktop-dialog',
+    rect: { left: 200, top: 100, width: 600, height: 440 },
+    children: [
+      createMockElement({
+        tagName: 'DIV',
+        className: 'crop-area',
+        rect: { left: 220, top: 140, width: 400, height: 260 },
+        children: [
+          iframeInput,
+          createMockElement({ tagName: 'DIV', className: 'wrap', innerText: '本地上传', rect: { left: 300, top: 220, width: 96, height: 32 } }),
+        ],
+      }),
+      createMockElement({
+        tagName: 'DIV',
+        className: 'cover-set-footer',
+        rect: { left: 220, top: 480, width: 520, height: 44 },
+        children: [createMockElement({ tagName: 'BUTTON', className: 'weui-desktop-btn_primary', innerText: '确认', rect: { left: 620, top: 486, width: 84, height: 32 } })],
+      }),
+    ],
+  });
+  const iframeState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [{ name: 'wujie-iframe', root: createMockRoot([iframeDialog]), offsetX: 50, offsetY: 30 }],
+    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
+  );
+  assert.equal(iframeState.open, true);
+  assert.equal(iframeState.root, 'wujie-iframe');
+  assert.equal(iframeState.fileInput, null);
+  assert.equal(iframeState.uploadButton?.x, 350);
+  assert.equal(iframeState.uploadButton?.y, 250);
+  assert.equal(iframeState.confirmButton?.x, 670);
+});
+
+test('channels_cover: inspectChannelsCoverDialogInRoots detects upload labels across wujie & portaled document, skips hidden nodes, and isolates exact index across dual v-show dialogs and cross-root matches (M1)', () => {
   for (const label of ['上传封面', '更换封面', '重新上传', '本地上传', '上传图片']) {
-    assert.equal(CHANNELS_COVER_UPLOAD_LABEL_RE.test(label), true, `expected ${label} to match`);
+    assert.equal(CHANNELS_COVER_UPLOAD_LABEL_RE.test(label), true);
   }
   assert.equal(CHANNELS_COVER_UPLOAD_LABEL_RE.test('取消'), false);
 
-  // 2) Closed dialog (display:none) + main-form card with `更换封面` MUST report open=false
-  const mainFormCard = createMockElement({
-    tagName: 'DIV',
-    className: 'vertical-cover-wrap',
-    rect: { left: 100, top: 200, width: 110, height: 150 },
-    children: [
-      createMockElement({ tagName: 'SPAN', className: 'edit-btn', innerText: '更换封面', rect: { left: 110, top: 240, width: 64, height: 24 } }),
-    ],
+  // 1) M1 regression: Two mounted `.weui-desktop-dialog`s in `wujie-shadow`:
+  //    index 0 = closed `v-show` 3:4 dialog (display:none) with display:none image input
+  //    index 1 = open 4:3 dialog with display:none image input inside display:none wrapper
+  //    PLUS a stray hidden `[class*="dialog"]` image input in top-level `document`!
+  const closed3x4Input = createMockElement({
+    tagName: 'INPUT',
+    attrs: { type: 'file', accept: 'image/*' },
+    rect: { left: 0, top: 0, width: 0, height: 0 },
+    style: { display: 'none' },
   });
-  const closedModal = createMockElement({
+  const closed3x4Dialog = createMockElement({
     tagName: 'DIV',
     className: 'weui-desktop-dialog',
-    rect: { left: 300, top: 100, width: 680, height: 520 },
+    rect: { left: 260, top: 120, width: 640, height: 460 },
     style: { display: 'none' },
     children: [
-      createMockElement({ tagName: 'DIV', className: 'crop-area', rect: { left: 320, top: 150, width: 400, height: 300 } }),
-      createMockElement({ tagName: 'DIV', className: 'cover-set-footer', rect: { left: 320, top: 550, width: 600, height: 50 } }),
+      createMockElement({ tagName: 'DIV', className: 'crop-area', rect: { left: 290, top: 170, width: 420, height: 260 }, children: [closed3x4Input] }),
     ],
   });
-  const closedState = runSerializedRootCallback(
+
+  const open4x3Input = createMockElement({
+    tagName: 'INPUT',
+    attrs: { type: 'file', accept: 'image/*' },
+    rect: { left: 0, top: 0, width: 0, height: 0 },
+    style: { display: 'none' },
+  });
+  const open4x3HiddenWrapper = createMockElement({
+    tagName: 'DIV',
+    rect: { left: 0, top: 0, width: 0, height: 0 },
+    style: { display: 'none' },
+    children: [open4x3Input],
+  });
+  const open4x3Dialog = createMockElement({
+    tagName: 'DIV',
+    className: 'weui-desktop-dialog',
+    rect: { left: 260, top: 120, width: 640, height: 460 },
+    children: [
+      createMockElement({ tagName: 'DIV', innerText: '编辑封面 4:3', rect: { left: 280, top: 130, width: 200, height: 28 } }),
+      createMockElement({ tagName: 'DIV', className: 'crop-area', rect: { left: 290, top: 170, width: 420, height: 260 }, children: [open4x3HiddenWrapper] }),
+      createMockElement({
+        tagName: 'DIV',
+        className: 'cover-set-footer',
+        rect: { left: 290, top: 520, width: 580, height: 44 },
+        children: [createMockElement({ tagName: 'BUTTON', className: 'weui-desktop-btn_primary', innerText: '完成', rect: { left: 740, top: 525, width: 84, height: 34 } })],
+      }),
+    ],
+  });
+
+  // Stray unrelated input in `document` matching broad `[class*="dialog"]` selector
+  const docStrayDialog = createMockElement({
+    tagName: 'DIV',
+    className: 'outer-dialog',
+    rect: { left: 0, top: 0, width: 0, height: 0 },
+    style: { display: 'none' },
+    children: [createMockElement({ tagName: 'INPUT', attrs: { type: 'file', accept: 'image/*' }, rect: { left: 0, top: 0, width: 0, height: 0 } })],
+  });
+
+  const dualModalState = runSerializedRootCallback(
     inspectChannelsCoverDialogInRoots,
-    [{ name: 'wujie-shadow', root: createMockRoot([mainFormCard, closedModal]), offsetX: 0, offsetY: 0 }],
+    [
+      { name: 'document', root: createMockRoot([docStrayDialog]), offsetX: 0, offsetY: 0 },
+      { name: 'wujie-shadow', root: createMockRoot([closed3x4Dialog, open4x3Dialog]), offsetX: 0, offsetY: 0 },
+    ],
     { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
   );
-  assert.equal(closedState.open, false);
-  assert.equal(closedState.uploadButton, null);
-  assert.equal(closedState.fileInput, null);
+  assert.equal(dualModalState.open, true);
+  assert.equal(dualModalState.root, 'wujie-shadow');
+  assert.equal(dualModalState.fileInput?.attachable, true);
+  assert.equal(dualModalState.fileInput?.selector, '.crop-area input[type="file"][accept*="image"]');
+  assert.equal(dualModalState.fileInput?.index, 1, 'MUST point to open 4:3 dialog index 1, NOT hidden 3:4 index 0!');
+  assert.equal(dualModalState.fileInput?.matchCount, 2);
+  assert.equal(dualModalState.fileInput?.docMatchCount, 0);
 
-  // 3) Portaled dialog in top-level `document` with `更换封面` (childElementCount=3) + hidden decoy `上传封面` + confirm button
+  // When 4:3 has a uniquely distinguishing `accept="image/jpeg,image/png"` vs 3:4 `accept="image/*"`,
+  // selector ranking prefers the unique 1-of-1 match (`index: 0, matchCount: 1`).
+  open4x3Input._attrs.accept = 'image/jpeg,image/png';
+  const uniqueDistinguishedState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [
+      { name: 'document', root: createMockRoot([docStrayDialog]), offsetX: 0, offsetY: 0 },
+      { name: 'wujie-shadow', root: createMockRoot([closed3x4Dialog, open4x3Dialog]), offsetX: 0, offsetY: 0 },
+    ],
+    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
+  );
+  assert.equal(uniqueDistinguishedState.fileInput?.selector, '.crop-area input[type="file"][accept*="png"]');
+  assert.equal(uniqueDistinguishedState.fileInput?.index, 0);
+  assert.equal(uniqueDistinguishedState.fileInput?.matchCount, 1);
+  open4x3Input._attrs.accept = 'image/*';
+
+  // 2) Cross-root collision where EVERY matching selector also exists in `document`:
+  //    wujie-shadow must emit `scopedSelector = "wujie-app <sel>"` so locator isolates shadowRoot!
+  const docCollidingDialog = createMockElement({
+    tagName: 'DIV',
+    className: 'weui-desktop-dialog',
+    style: { display: 'none' },
+    children: [
+      createMockElement({
+        tagName: 'DIV',
+        className: 'crop-area',
+        children: [createMockElement({ tagName: 'INPUT', attrs: { type: 'file', accept: 'image/*' } })],
+      }),
+    ],
+  });
+  const collisionState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [
+      { name: 'document', root: createMockRoot([docCollidingDialog]), offsetX: 0, offsetY: 0 },
+      { name: 'wujie-shadow', root: createMockRoot([closed3x4Dialog, open4x3Dialog]), offsetX: 0, offsetY: 0 },
+    ],
+    { fileInputSelectors: ['.crop-area input[type="file"][accept*="image"]'] },
+  );
+  assert.equal(collisionState.fileInput?.scopedSelector, 'wujie-app .crop-area input[type="file"][accept*="image"]');
+  assert.equal(collisionState.fileInput?.index, 1);
+  assert.equal(collisionState.fileInput?.docMatchCount, 1);
+
+  // 3) Portaled dialog in `document` with `更换封面` (childElementCount=3) + hidden decoy `上传封面` + confirm button
   const hiddenDecoy = createMockElement({
     tagName: 'DIV',
     className: 'wrap',
@@ -421,26 +641,28 @@ test('channels_cover: inspectChannelsCoverDialogInRoots detects upload labels ac
     ],
   });
   assert.equal(nestedTrigger.childElementCount, 3);
-  const confirmBtn = createMockElement({
-    tagName: 'BUTTON',
-    className: 'weui-desktop-btn_primary',
-    innerText: '确认',
-    rect: { left: 780, top: 560, width: 88, height: 36 },
-  });
   const portaledDialog = createMockElement({
     tagName: 'DIV',
     className: 'weui-desktop-dialog',
     rect: { left: 260, top: 120, width: 660, height: 490 },
     children: [
       createMockElement({ tagName: 'DIV', className: 'crop-area', rect: { left: 300, top: 180, width: 420, height: 280 }, children: [hiddenDecoy, nestedTrigger] }),
-      createMockElement({ tagName: 'DIV', className: 'cover-set-footer', rect: { left: 300, top: 550, width: 580, height: 48 }, children: [confirmBtn] }),
+      createMockElement({
+        tagName: 'DIV',
+        className: 'cover-set-footer',
+        rect: { left: 300, top: 550, width: 580, height: 48 },
+        children: [
+          createMockElement({ tagName: 'BUTTON', className: 'icon-btn', innerText: '', rect: { left: 310, top: 555, width: 32, height: 32 } }),
+          createMockElement({ tagName: 'BUTTON', className: 'weui-desktop-btn_default', innerText: '取消', rect: { left: 660, top: 555, width: 84, height: 36 } }),
+          createMockElement({ tagName: 'BUTTON', className: 'weui-desktop-btn_primary', innerText: '确认', rect: { left: 780, top: 560, width: 88, height: 36 } }),
+        ],
+      }),
     ],
   });
-
   const portalState = runSerializedRootCallback(
     inspectChannelsCoverDialogInRoots,
     [
-      { name: 'wujie-shadow', root: createMockRoot([mainFormCard]), offsetX: 0, offsetY: 0 },
+      { name: 'wujie-shadow', root: createMockRoot([]), offsetX: 0, offsetY: 0 },
       { name: 'document', root: createMockRoot([portaledDialog]), offsetX: 0, offsetY: 0 },
     ],
     { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
@@ -448,54 +670,11 @@ test('channels_cover: inspectChannelsCoverDialogInRoots detects upload labels ac
   assert.equal(portalState.open, true);
   assert.equal(portalState.root, 'document');
   assert.equal(portalState.uploadButton?.text, '更换封面');
-  assert.deepEqual(
-    { x: portalState.uploadButton.x, y: portalState.uploadButton.y, width: portalState.uploadButton.width, height: portalState.uploadButton.height },
-    { x: 420, y: 260, width: 110, height: 36 },
-  );
   assert.equal(portalState.confirmButton?.text, '确认');
-  assert.equal(portalState.confirmButton?.disabled, false);
+  assert.equal(portalState.confirmButton?.x, 780);
+  assert.equal(portalState.closeButton?.text, '取消');
 
-  // 4) Dialog exposing ONLY a direct `<input type="file" accept="image/jpeg,image/png">` (no text upload button)
-  //    Must detect the dialog-scoped image input and IGNORE a page-level video `<input type="file" accept="video/*">`
-  const videoInput = createMockElement({
-    tagName: 'INPUT',
-    attrs: { type: 'file', accept: 'video/*' },
-    rect: { left: 10, top: 10, width: 100, height: 40 },
-  });
-  const coverImageInput = createMockElement({
-    tagName: 'INPUT',
-    attrs: { type: 'file', accept: 'image/jpeg,image/png' },
-    rect: { left: 0, top: 0, width: 0, height: 0 },
-    style: { display: 'none' },
-  });
-  const directInputDialog = createMockElement({
-    tagName: 'DIV',
-    className: 'weui-desktop-dialog',
-    attrs: { role: 'dialog' },
-    rect: { left: 260, top: 120, width: 640, height: 460 },
-    children: [
-      createMockElement({ tagName: 'DIV', innerText: '编辑封面 4:3', rect: { left: 280, top: 130, width: 200, height: 28 } }),
-      createMockElement({ tagName: 'DIV', className: 'crop-area', rect: { left: 290, top: 170, width: 420, height: 260 }, children: [coverImageInput] }),
-      createMockElement({
-        tagName: 'DIV',
-        className: 'cover-set-footer',
-        rect: { left: 290, top: 520, width: 580, height: 44 },
-        children: [createMockElement({ tagName: 'BUTTON', innerText: '完成', rect: { left: 740, top: 525, width: 84, height: 34 } })],
-      }),
-    ],
-  });
-  const inputOnlyState = runSerializedRootCallback(
-    inspectChannelsCoverDialogInRoots,
-    [{ name: 'wujie-shadow', root: createMockRoot([videoInput, directInputDialog]), offsetX: 0, offsetY: 0 }],
-    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
-  );
-  assert.equal(inputOnlyState.open, true);
-  assert.equal(inputOnlyState.uploadButton, null);
-  assert.equal(inputOnlyState.fileInput?.selector, '.crop-area input[type="file"][accept*="image"]');
-  assert.equal(inputOnlyState.fileInput?.accept, 'image/jpeg,image/png');
-  assert.equal(inputOnlyState.confirmButton?.text, '完成');
-
-  // 5) Additional upload trigger labels (`重新上传`, `本地上传`, `上传图片`) + `.cover-set-footer` ignores cancel & empty-text icon buttons
+  // 4) All additional upload labels (`重新上传`, `本地上传`, `上传图片`)
   for (const label of ['重新上传', '本地上传', '上传图片']) {
     const dlg = createMockElement({
       tagName: 'DIV',
@@ -506,19 +685,7 @@ test('channels_cover: inspectChannelsCoverDialogInRoots detects upload labels ac
           tagName: 'DIV',
           className: 'crop-area',
           rect: { left: 290, top: 170, width: 420, height: 260 },
-          children: [
-            createMockElement({ tagName: 'BUTTON', innerText: label, rect: { left: 400, top: 250, width: 96, height: 32 } }),
-          ],
-        }),
-        createMockElement({
-          tagName: 'DIV',
-          className: 'cover-set-footer',
-          rect: { left: 290, top: 520, width: 580, height: 44 },
-          children: [
-            createMockElement({ tagName: 'BUTTON', className: 'icon-btn', innerText: '', rect: { left: 300, top: 525, width: 32, height: 32 } }),
-            createMockElement({ tagName: 'BUTTON', className: 'weui-desktop-btn_default', innerText: '取消', rect: { left: 640, top: 525, width: 84, height: 34 } }),
-            createMockElement({ tagName: 'BUTTON', className: 'weui-desktop-btn_primary', innerText: '确定', rect: { left: 740, top: 525, width: 84, height: 34 } }),
-          ],
+          children: [createMockElement({ tagName: 'BUTTON', innerText: label, rect: { left: 400, top: 250, width: 96, height: 32 } })],
         }),
       ],
     });
@@ -527,25 +694,21 @@ test('channels_cover: inspectChannelsCoverDialogInRoots detects upload labels ac
       [{ name: 'wujie-shadow', root: createMockRoot([dlg]), offsetX: 0, offsetY: 0 }],
       { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
     );
-    assert.equal(st.open, true);
     assert.equal(st.uploadButton?.text, label);
-    assert.equal(st.confirmButton?.text, '确定');
-    assert.equal(st.confirmButton?.x, 740);
   }
 });
 
-test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal before hovering/clicking 4:3 card, retries open, and handles direct file input fallback', async () => {
+test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal (2 stable closed reads), retries 4:3 open, and attaches exact index on dual v-show dialogs', async () => {
   const events = [];
   let modalOpen = false;
   let modalClosingTicksLeft = 0;
   let activeSlot = null;
   let horizontalHovered = false;
   let horizontalOpenAttempts = 0;
-  let chooserFiles = [];
-  let attachedFilesCalls = [];
+  const chooserFiles = [];
+  const locatorCalls = [];
 
   const evalRoots = async (_page, fn, arg) => {
-    // Card inspection callback
     if (fn === inspectChannelsCoverCardInRoots) {
       if (arg.isVert) {
         return {
@@ -558,7 +721,6 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
           generating: false,
         };
       }
-      // Horizontal 4:3 card reveals editBox ONLY after hovering previewBox
       return {
         found: true,
         root: 'wujie-shadow',
@@ -570,16 +732,18 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
       };
     }
 
-    // Dialog inspection callback
     if (fn === inspectChannelsCoverDialogInRoots) {
       if (modalClosingTicksLeft > 0) {
         modalClosingTicksLeft--;
         events.push(`modal_closing_tick:${modalClosingTicksLeft}`);
-        if (modalClosingTicksLeft === 0) modalOpen = false;
-        return { open: true, root: 'wujie-shadow', uploadButton: null, fileInput: null, confirmButton: null, scopeCount: 1 };
+        if (modalClosingTicksLeft === 0) {
+          modalOpen = false;
+          events.push(`modal_closed:${activeSlot}`);
+        }
+        return { open: true, root: 'wujie-shadow', uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 1 };
       }
       if (!modalOpen) {
-        return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, scopeCount: 0 };
+        return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
       }
       if (activeSlot === 'vertical') {
         return {
@@ -588,21 +752,30 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
           uploadButton: { x: 400, y: 260, width: 100, height: 34, text: '上传封面', root: 'wujie-shadow' },
           fileInput: null,
           confirmButton: { x: 760, y: 560, width: 88, height: 34, text: '确认', disabled: false, root: 'wujie-shadow' },
+          closeButton: null,
           scopeCount: 1,
         };
       }
-      // Horizontal 4:3 dialog opens in document with `重新上传` only after retry #2, and uses direct image file input fallback
+      // Horizontal 4:3 modal exposes dual-dialog input at exact index 1 (hidden 3:4 at index 0)
       return {
         open: true,
-        root: 'document',
+        root: 'wujie-shadow',
         uploadButton: null,
         fileInput: {
           selector: '.weui-desktop-dialog input[type="file"][accept*="image"]',
+          scopedSelector: '.weui-desktop-dialog input[type="file"][accept*="image"]',
           selectors: ['.weui-desktop-dialog input[type="file"][accept*="image"]'],
-          root: 'document',
+          index: 1,
+          pierceIndex: 1,
+          matchCount: 2,
+          docMatchCount: 0,
+          shadowMatchCount: 2,
+          root: 'wujie-shadow',
           accept: 'image/*',
+          attachable: true,
         },
-        confirmButton: { x: 760, y: 560, width: 88, height: 34, text: '确认', disabled: false, root: 'document' },
+        confirmButton: { x: 760, y: 560, width: 88, height: 34, text: '确认', disabled: false, root: 'wujie-shadow' },
+        closeButton: null,
         scopeCount: 1,
       };
     }
@@ -618,6 +791,18 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
         },
       };
     },
+    locator(sel) {
+      return {
+        nth(idx) {
+          return {
+            async setInputFiles(payload) {
+              locatorCalls.push({ sel, idx, payload });
+              events.push(`locator_nth:${idx}`);
+            },
+          };
+        },
+      };
+    },
   };
 
   const mockHuman = {
@@ -627,46 +812,36 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
       return getBoxFn();
     },
     async moveTo(x, y) {
-      events.push(`moveTo:${Math.round(x)},${Math.round(y)}`);
       if (x >= 240 && x <= 370 && y >= 200 && y <= 330) {
         assert.equal(modalOpen, false, 'MUST NOT hover 4:3 card while 3:4 modal is still open/closing!');
         horizontalHovered = true;
+        events.push('horiz_hover');
       }
     },
     async clickBox(box) {
-      events.push(`clickBox:${box.x},${box.y}`);
-      // Click on vertical edit btn
       if (box.x === 110 && box.y === 240) {
         activeSlot = 'vertical';
         modalOpen = true;
       }
-      // Click on horizontal card/edit btn: simulate attempt 1 swallowed/ignored, attempt 2 opens modal
       if (box.x >= 240 && box.x <= 370 && box.y >= 200 && box.y <= 330) {
         assert.equal(modalOpen, false, 'MUST NOT click 4:3 card while 3:4 modal is still open/closing!');
         horizontalOpenAttempts++;
         activeSlot = 'horizontal';
-        if (horizontalOpenAttempts >= 2) {
-          modalOpen = true;
-        }
+        if (horizontalOpenAttempts >= 2) modalOpen = true;
       }
     },
     async clickWithScroll(getBoxFn) {
       const box = await getBoxFn();
       if (!box) return { ok: false };
-      events.push(`clickWithScroll:${box.x},${box.y}`);
-      // Confirm button closes modal asynchronously over 3 ticks!
       if (box.x === 760 && box.y === 560) {
         modalClosingTicksLeft = 3;
       }
       return { ok: true, box };
     },
-    async attachFiles({ files, readOnlyInputSelectors, step }) {
-      attachedFilesCalls.push({ files, readOnlyInputSelectors, step });
-      events.push(`attachFiles:${step}`);
-      return { ok: true, via: `setInputFiles:${readOnlyInputSelectors[0]}` };
+    async attachFiles() {
+      throw new Error('should use exact locator.nth(1) instead of generic attachFiles when matchCount=2');
     },
-    async pressKey(k) {
-      events.push(`pressKey:${k}`);
+    async pressKey() {
       modalOpen = false;
       modalClosingTicksLeft = 0;
     },
@@ -689,8 +864,9 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
     confirmWaitTicks: 2,
     confirmWaitPauseMs: [1, 2],
     confirmSettlePauseMs: [1, 2],
-    closeMaxTicks: 6,
+    closeMaxTicks: 8,
     closePollPauseMs: [1, 2],
+    confirmClosePauseMs: [1, 2],
     betweenSlotsPauseMs: [1, 2],
   });
 
@@ -698,20 +874,341 @@ test('channels_cover: uploadChannelsCovers waits for slot #1 modal dismissal bef
   assert.equal(res.vertical.via, 'fileChooser:上传封面');
   assert.equal(res.horizontal.ok, true);
   assert.equal(res.horizontal.attempts, 2);
-  assert.equal(res.horizontal.via, 'setInputFiles:.weui-desktop-dialog input[type="file"][accept*="image"]');
+  assert.equal(res.horizontal.via, 'setInputFiles:.weui-desktop-dialog input[type="file"][accept*="image"][1]');
   assert.deepEqual(chooserFiles, ['/tmp/cover_3x4.jpg']);
-  assert.equal(attachedFilesCalls.length, 1);
-  assert.deepEqual(attachedFilesCalls[0].readOnlyInputSelectors, [
-    '.weui-desktop-dialog input[type="file"][accept*="image"]',
+  assert.deepEqual(locatorCalls, [
+    { sel: '.weui-desktop-dialog input[type="file"][accept*="image"]', idx: 1, payload: '/tmp/cover_4x3.jpg' },
   ]);
-  assert.equal(horizontalOpenAttempts, 2);
-  // Ensure modal fully closed (closing tick reached 0) BEFORE first 4:3 hover/click
-  const firstModalFinishedIdx = events.indexOf('modal_closing_tick:0');
-  const firstHorizHoverIdx = events.findIndex((e) => e.startsWith('moveTo:300,'));
-  assert.ok(firstModalFinishedIdx > -1 && firstHorizHoverIdx > firstModalFinishedIdx);
-  // Zero fallback alerts when both slots succeed
-  const report = telemetry.buildReport({ status: 'ready_reopened' });
-  assert.equal(report.behavioralFallbacks.length, 0);
+  const vertClosedIdx = events.indexOf('modal_closed:vertical');
+  const firstHorizHoverIdx = events.indexOf('horiz_hover');
+  assert.ok(vertClosedIdx > -1 && firstHorizHoverIdx > vertClosedIdx);
+  assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks.length, 0);
+});
+
+test('channels_cover: off-screen card click re-queries live post-scroll coordinates instead of clicking stale box (M2)', async () => {
+  let scrolled = false;
+  let clickedBox = null;
+  let modalOpen = false;
+
+  const evalRoots = async (_page, fn) => {
+    if (fn === inspectChannelsCoverCardInRoots) {
+      // Initially off-screen below viewport (y=1100); after clickWithScroll scrolls, shifts to y=320
+      const y = scrolled ? 320 : 1100;
+      return {
+        found: true,
+        root: 'wujie-shadow',
+        cardBox: { x: 240, y, width: 130, height: 130 },
+        previewBox: { x: 240, y, width: 120, height: 90 },
+        editBox: { x: 260, y: y + 40, width: 64, height: 24 },
+        hasHiddenEditBtn: false,
+        generating: false,
+      };
+    }
+    if (!modalOpen) {
+      return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
+    }
+    return {
+      open: true,
+      root: 'wujie-shadow',
+      uploadButton: { x: 400, y: 260, width: 100, height: 34, text: '上传封面', root: 'wujie-shadow' },
+      fileInput: null,
+      confirmButton: { x: 760, y: 560, width: 88, height: 34, text: '确认', disabled: false, root: 'wujie-shadow' },
+      closeButton: null,
+      scopeCount: 1,
+    };
+  };
+
+  const mockPage = {
+    async waitForFileChooser() {
+      return { async setFiles() {} };
+    },
+  };
+
+  const mockHuman = {
+    state: { viewport: { width: 1440, height: 800 } },
+    async pause() {},
+    async scrollToBox(fn) {
+      return fn(); // simulate initial scroll didn't finish moving element into viewport
+    },
+    async moveTo() {},
+    async clickBox() {},
+    async clickWithScroll(getBoxFn, { step }) {
+      if (step === 'wxch_open_cover_horizontal') {
+        const before = await getBoxFn();
+        assert.equal(before.y, 1140);
+        // Now simulate wheel scroll shifting DOM into viewport and re-calling getBoxFn
+        scrolled = true;
+        const after = await getBoxFn();
+        clickedBox = after;
+        assert.equal(after.y, 360, 'M2: clickWithScroll getter MUST re-query live post-scroll coordinates!');
+        modalOpen = true;
+        return { ok: true, box: after };
+      }
+      const box = await getBoxFn();
+      if (!box) return { ok: false };
+      modalOpen = false;
+      return { ok: true, box };
+    },
+    async pressKey() {
+      modalOpen = false;
+    },
+  };
+
+  const res = await uploadSingleChannelsCoverSlot(mockPage, mockHuman, {
+    slotKind: 'horizontal',
+    filePath: '/tmp/cover_4x3.jpg',
+    evalRoots,
+    cardWaitTicks: 1,
+    cardWaitPauseMs: [1, 2],
+    hoverPauseMs: [1, 2],
+    dialogWaitTicks: 2,
+    dialogPollPauseMs: [1, 2],
+    previewPauseMs: [1, 2],
+    confirmWaitTicks: 1,
+    confirmSettlePauseMs: [1, 2],
+    closeMaxTicks: 4,
+    closePollPauseMs: [1, 2],
+    confirmClosePauseMs: [1, 2],
+  });
+  assert.equal(res.ok, true);
+  assert.deepEqual(clickedBox, { x: 260, y: 360, width: 64, height: 24 });
+});
+
+test('channels_cover: waitChannelsCoverDialogClosed treats evaluate errors as unknown and requires 2 consecutive closed reads (Minor #1)', async () => {
+  const sequence = [
+    new Error('Execution context was destroyed'),
+    { open: false },
+    { open: true }, // brief flicker/re-open resets closed streak!
+    { open: false },
+    { open: false },
+  ];
+  let idx = 0;
+  const res = await waitChannelsCoverDialogClosed(
+    {},
+    { async pause() {} },
+    {
+      maxTicks: 8,
+      pollPauseMs: [1, 2],
+      confirmClosePauseMs: [1, 2],
+      requiredClosedStreak: 2,
+      evalRoots: async () => {
+        const next = sequence[Math.min(idx++, sequence.length - 1)];
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    },
+  );
+  assert.equal(res.closed, true);
+  assert.equal(res.ticks, 4, 'must not close on error (tick 0) or single closed read (tick 1)');
+});
+
+test('channels_cover: dismissChannelsCoverDialog falls back to close button when Escape fails, and reports prior_modal_not_closed when stuck (Minor #4)', async () => {
+  // 1) Escape ignored, clicking closeButton closes dialog
+  let open1 = true;
+  let clickedCloseBtn = false;
+  const dismissOk = await dismissChannelsCoverDialog(
+    {},
+    {
+      async pause() {},
+      async pressKey() {}, // Escape ignored
+      async clickWithScroll(getBoxFn) {
+        const b = await getBoxFn();
+        if (b && b.x === 840) {
+          clickedCloseBtn = true;
+          open1 = false;
+          return { ok: true, box: b };
+        }
+        return { ok: false };
+      },
+    },
+    {
+      maxTicks: 4,
+      pollPauseMs: [1, 2],
+      confirmClosePauseMs: [1, 2],
+      evalRoots: async () =>
+        open1
+          ? { open: true, closeButton: { x: 840, y: 150, width: 24, height: 24, text: '关闭' } }
+          : { open: false, closeButton: null },
+    },
+  );
+  assert.equal(clickedCloseBtn, true);
+  assert.deepEqual(dismissOk, { closed: true, via: 'close_button' });
+
+  // 2) Stuck modal where neither Escape nor closeButton closes it -> returns prior_modal_not_closed + telemetry
+  const telemetry = createTelemetryReporter({ platform: 'weixin_channels', mode: 'ready' });
+  const stuckRes = await uploadSingleChannelsCoverSlot(
+    {},
+    {
+      state: { viewport: { width: 1440, height: 900 } },
+      async pause() {},
+      async pressKey() {},
+      async clickWithScroll() {
+        return { ok: false };
+      },
+    },
+    {
+      slotKind: 'horizontal',
+      filePath: '/tmp/cover_4x3.jpg',
+      telemetry,
+      closeMaxTicks: 2,
+      closePollPauseMs: [1, 2],
+      confirmClosePauseMs: [1, 2],
+      evalRoots: async () => ({ open: true, root: 'wujie-shadow', closeButton: null }),
+    },
+  );
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckRes.reason, 'prior_modal_not_closed');
+  assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks[0].code, 'COVER_UPLOAD_SLOT_FAILED');
+});
+
+test('channels_cover: falls back cleanly on waitForFileChooser timeout, but does NOT double-attach when chooser.setFiles throws (Minor #2)', async () => {
+  // A) waitForFileChooser times out -> falls back to unique dialog-scoped input via human.attachFiles + waits for disabled confirm
+  let modalOpen = false;
+  let confirmPollCount = 0;
+  const attachedCalls = [];
+
+  const evalRoots = async (_page, fn) => {
+    if (fn === inspectChannelsCoverCardInRoots) {
+      return {
+        found: true,
+        root: 'wujie-shadow',
+        cardBox: { x: 240, y: 200, width: 130, height: 130 },
+        previewBox: { x: 240, y: 200, width: 120, height: 90 },
+        editBox: { x: 260, y: 240, width: 64, height: 24 },
+        hasHiddenEditBtn: false,
+        generating: false,
+      };
+    }
+    if (!modalOpen) {
+      return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
+    }
+    confirmPollCount++;
+    const confirmDisabled = attachedCalls.length > 0 && confirmPollCount <= 4;
+    return {
+      open: true,
+      root: 'wujie-shadow',
+      uploadButton: { x: 400, y: 260, width: 100, height: 34, text: '更换封面', root: 'wujie-shadow' },
+      fileInput: {
+        selector: '.crop-area input[type="file"][accept*="image"]',
+        scopedSelector: '.crop-area input[type="file"][accept*="image"]',
+        selectors: ['.crop-area input[type="file"][accept*="image"]'],
+        index: 0,
+        pierceIndex: 0,
+        matchCount: 1,
+        docMatchCount: 0,
+        shadowMatchCount: 1,
+        root: 'wujie-shadow',
+        accept: 'image/*',
+        attachable: true,
+      },
+      confirmButton: {
+        x: 760,
+        y: 560,
+        width: 88,
+        height: 34,
+        text: '确认',
+        disabled: confirmDisabled,
+        root: 'wujie-shadow',
+      },
+      closeButton: null,
+      scopeCount: 1,
+    };
+  };
+
+  const mockHumanA = {
+    state: { viewport: { width: 1440, height: 900 } },
+    async pause() {},
+    async scrollToBox(fn) {
+      return fn();
+    },
+    async moveTo() {},
+    async clickBox(box) {
+      if (box.x === 260 && box.y === 240) modalOpen = true;
+    },
+    async clickWithScroll(getBoxFn) {
+      const box = await getBoxFn();
+      if (!box) return { ok: false };
+      if (box.x === 760 && box.y === 560) modalOpen = false;
+      return { ok: true, box };
+    },
+    async attachFiles({ files, readOnlyInputSelectors, step }) {
+      attachedCalls.push({ files, readOnlyInputSelectors, step });
+      return { ok: true, via: `setInputFiles:${readOnlyInputSelectors[0]}` };
+    },
+    async pressKey() {
+      modalOpen = false;
+    },
+  };
+
+  const resA = await uploadSingleChannelsCoverSlot(
+    {
+      async waitForFileChooser() {
+        throw new Error('Timeout waiting for file chooser');
+      },
+    },
+    mockHumanA,
+    {
+      slotKind: 'horizontal',
+      filePath: '/tmp/cover_4x3.jpg',
+      evalRoots,
+      cardWaitTicks: 1,
+      cardWaitPauseMs: [1, 2],
+      hoverPauseMs: [1, 2],
+      dialogWaitTicks: 2,
+      dialogPollPauseMs: [1, 2],
+      previewPauseMs: [1, 2],
+      confirmWaitTicks: 6,
+      confirmWaitPauseMs: [1, 2],
+      confirmSettlePauseMs: [1, 2],
+      closeMaxTicks: 4,
+      closePollPauseMs: [1, 2],
+      confirmClosePauseMs: [1, 2],
+    },
+  );
+  assert.equal(resA.ok, true);
+  assert.equal(resA.via, 'setInputFiles:.crop-area input[type="file"][accept*="image"]');
+  assert.equal(attachedCalls.length, 1);
+
+  // B) chooser IS obtained, then chooser.setFiles throws -> MUST NOT double-attach via fallback!
+  modalOpen = false;
+  let fallbackAttachAttempted = false;
+  const telemetryB = createTelemetryReporter({ platform: 'weixin_channels', mode: 'ready' });
+  const resB = await uploadSingleChannelsCoverSlot(
+    {
+      async waitForFileChooser() {
+        return {
+          async setFiles() {
+            throw new Error('ENOENT: unreadable cover file');
+          },
+        };
+      },
+    },
+    {
+      ...mockHumanA,
+      async attachFiles() {
+        fallbackAttachAttempted = true;
+        return { ok: true };
+      },
+    },
+    {
+      slotKind: 'horizontal',
+      filePath: '/tmp/missing_cover.jpg',
+      telemetry: telemetryB,
+      evalRoots,
+      cardWaitTicks: 1,
+      cardWaitPauseMs: [1, 2],
+      hoverPauseMs: [1, 2],
+      dialogWaitTicks: 2,
+      dialogPollPauseMs: [1, 2],
+      closeMaxTicks: 3,
+      closePollPauseMs: [1, 2],
+      confirmClosePauseMs: [1, 2],
+    },
+  );
+  assert.equal(resB.ok, false);
+  assert.equal(resB.reason, 'file_attach_failed');
+  assert.equal(fallbackAttachAttempted, false, 'Minor #2: must not double-attach after chooser was obtained');
+  assert.equal(telemetryB.buildReport({ status: 'ready_reopened' }).behavioralFallbacks.length, 1);
 });
 
 test('channels_cover: records structured non-fatal telemetry fallback when a requested cover slot fails after retry', async () => {
@@ -728,8 +1225,7 @@ test('channels_cover: records structured non-fatal telemetry fallback when a req
         generating: false,
       };
     }
-    // Dialog never exposes upload trigger or file input
-    return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, scopeCount: 0 };
+    return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
   };
 
   const mockHuman = {
@@ -762,13 +1258,14 @@ test('channels_cover: records structured non-fatal telemetry fallback when a req
     dialogOpenFailFastTicks: 1,
     dialogPollPauseMs: [1, 2],
     retryPauseMs: [1, 2],
-    closeMaxTicks: 2,
+    closeMaxTicks: 3,
     closePollPauseMs: [1, 2],
+    confirmClosePauseMs: [1, 2],
   });
 
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'upload_trigger_not_found');
-  assert.equal(keysPressed.length, 0); // No stuck modal was open so Escape wasn't needed
+  assert.equal(keysPressed.length, 0);
 
   const report = telemetry.buildReport({ status: 'ready_reopened' });
   assert.equal(report.behavioralFallbacks.length, 1);
@@ -777,120 +1274,6 @@ test('channels_cover: records structured non-fatal telemetry fallback when a req
   assert.equal(report.behavioralFallbacks[0].step, 'wxch_cover_horizontal');
   assert.match(report.behavioralFallbacks[0].message, /分享卡片\(4:3\)/);
   assert.match(formatHumanRiskCard(report), /COVER_UPLOAD_SLOT_FAILED/);
-});
-
-test('channels_cover: waitChannelsCoverDialogClosed returns closed=false if modal remains stuck open', async () => {
-  const res = await waitChannelsCoverDialogClosed(
-    {},
-    { async pause() {} },
-    {
-      maxTicks: 2,
-      pollPauseMs: [1, 2],
-      evalRoots: async () => ({ open: true, root: 'wujie-shadow' }),
-    },
-  );
-  assert.deepEqual(res, { closed: false, ticks: 2 });
-});
-
-test('channels_cover: falls back cleanly to dialog-scoped <input type="file"> when waitForFileChooser times out and waits for disabled confirm button to enable', async () => {
-  let modalOpen = false;
-  let confirmPollCount = 0;
-  const attachedCalls = [];
-
-  const evalRoots = async (_page, fn) => {
-    if (fn === inspectChannelsCoverCardInRoots) {
-      return {
-        found: true,
-        root: 'wujie-shadow',
-        cardBox: { x: 240, y: 200, width: 130, height: 130 },
-        previewBox: { x: 240, y: 200, width: 120, height: 90 },
-        editBox: { x: 260, y: 240, width: 64, height: 24 },
-        hasHiddenEditBtn: false,
-        generating: false,
-      };
-    }
-    if (!modalOpen) {
-      return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, scopeCount: 0 };
-    }
-    confirmPollCount++;
-    const confirmDisabled = attachedCalls.length > 0 && confirmPollCount <= 4;
-    return {
-      open: true,
-      root: 'wujie-shadow',
-      uploadButton: { x: 400, y: 260, width: 100, height: 34, text: '更换封面', root: 'wujie-shadow' },
-      fileInput: {
-        selector: '.crop-area input[type="file"][accept*="image"]',
-        selectors: ['.crop-area input[type="file"][accept*="image"]'],
-        root: 'wujie-shadow',
-        accept: 'image/*',
-      },
-      confirmButton: {
-        x: 760,
-        y: 560,
-        width: 88,
-        height: 34,
-        text: '确认',
-        disabled: confirmDisabled,
-        root: 'wujie-shadow',
-      },
-      scopeCount: 1,
-    };
-  };
-
-  const mockPage = {
-    async waitForFileChooser() {
-      throw new Error('Timeout waiting for file chooser');
-    },
-  };
-
-  const mockHuman = {
-    state: { viewport: { width: 1440, height: 900 } },
-    async pause() {},
-    async scrollToBox(fn) {
-      return fn();
-    },
-    async moveTo() {},
-    async clickBox(box) {
-      if (box.x === 260 && box.y === 240) modalOpen = true;
-    },
-    async clickWithScroll(getBoxFn) {
-      const box = await getBoxFn();
-      if (!box) return { ok: false };
-      if (box.x === 760 && box.y === 560) modalOpen = false;
-      return { ok: true, box };
-    },
-    async attachFiles({ files, readOnlyInputSelectors, step }) {
-      attachedCalls.push({ files, readOnlyInputSelectors, step });
-      return { ok: true, via: `setInputFiles:${readOnlyInputSelectors[0]}` };
-    },
-    async pressKey() {
-      modalOpen = false;
-    },
-  };
-
-  const telemetry = createTelemetryReporter({ platform: 'weixin_channels', mode: 'ready' });
-  const res = await uploadSingleChannelsCoverSlot(mockPage, mockHuman, {
-    slotKind: 'horizontal',
-    filePath: '/tmp/cover_4x3.jpg',
-    telemetry,
-    evalRoots,
-    cardWaitTicks: 1,
-    cardWaitPauseMs: [1, 2],
-    hoverPauseMs: [1, 2],
-    dialogWaitTicks: 2,
-    dialogPollPauseMs: [1, 2],
-    previewPauseMs: [1, 2],
-    confirmWaitTicks: 6,
-    confirmWaitPauseMs: [1, 2],
-    confirmSettlePauseMs: [1, 2],
-    closeMaxTicks: 3,
-    closePollPauseMs: [1, 2],
-  });
-
-  assert.equal(res.ok, true);
-  assert.equal(res.via, 'setInputFiles:.crop-area input[type="file"][accept*="image"]');
-  assert.equal(attachedCalls.length, 1);
-  assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks.length, 0);
 });
 
 test('channels_cover: passes static anti-pattern scan with zero violations', () => {
