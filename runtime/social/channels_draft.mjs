@@ -33,6 +33,7 @@ import {
   createUploadWatchdog,
 } from '../lib/ego_dom.mjs';
 import { declareChannelsAiGenerated } from '../lib/ai_declare.mjs';
+import { uploadChannelsCovers as runChannelsCoverUploads } from '../lib/channels_cover.mjs';
 
 function existingFileOrNull(p) {
   if (!p) return null;
@@ -462,144 +463,13 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
   }
 }
 
-async function uploadSingleChannelsCoverSlot(slotKind, filePath) {
-  const isVert = slotKind === 'vertical';
-  const labelHint = isVert ? '个人主页卡片' : '分享卡片';
-  const ratioHint = isVert ? '3:4' : '4:3';
-
-  const getCardBox = () =>
-    evalAllRoots(
-      page,
-      (roots, cfg) => {
-        for (const { name, root, offsetX, offsetY } of roots) {
-          if (name === 'document') continue;
-          const wrapSel = cfg.isVert
-            ? '.vertical-cover-wrap .edit-btn, .vertical-cover-wrap .vertical-img-wrap, .vertical-cover-wrap'
-            : '.horizon-cover-wrap .edit-btn, .horizontal-cover-wrap .edit-btn, .horizon-cover-wrap .horizon-img-wrap, .horizontal-cover-wrap .horizontal-img-wrap, .horizon-cover-wrap, .horizontal-cover-wrap';
-          let target = root.querySelector(wrapSel);
-          if (!target) {
-            const allCards = Array.from(root.querySelectorAll('[class*="cover-wrap"], [class*="img-popover-wrap"]')).filter(
-              (el) => el.getBoundingClientRect().width > 30 && el.getBoundingClientRect().height > 30,
-            );
-            target = allCards.find((el) => (el.innerText || '').includes(cfg.labelHint) || (el.innerText || '').includes(cfg.ratioHint));
-            if (!target && allCards.length >= 2) {
-              target = cfg.isVert ? allCards[0] : allCards[1];
-            }
-          }
-          if (target) {
-            const r = target.getBoundingClientRect();
-            if (r.width > 20 && r.height > 20) {
-              return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-            }
-          }
-        }
-        return null;
-      },
-      { isVert, labelHint, ratioHint },
-    );
-
-  // Wait briefly if this cover slot still shows 「生成中」 right after video upload
-  for (let w = 0; w < 10; w++) {
-    const readyCard = await getCardBox();
-    if (readyCard && readyCard.width > 20 && readyCard.height >= 14) break;
-    await human.pause(500, 800);
-  }
-
-  const openClick = await human.clickWithScroll(getCardBox, {
-    kind: 'button',
-    step: `wxch_open_cover_${slotKind}`,
-  });
-  if (!openClick.ok) {
-    console.warn(`[wxch] 未找到${labelHint}(${ratioHint})封面编辑入口`);
-    return false;
-  }
-
-  // Wait for cover editor dialog (.crop-area / 「上传封面」)
-  let uploadBtnBox = null;
-  for (let i = 0; i < 12; i++) {
-    await human.pause(450, 750);
-    uploadBtnBox = await evalAllRoots(page, (roots) => {
-      for (const { name, root, offsetX, offsetY } of roots) {
-        if (name === 'document') continue;
-        const wrap = Array.from(root.querySelectorAll('.crop-area .wrap, .cover-slider-wrap .wrap, div, span')).find((el) => {
-          const t = (el.innerText || '').replace(/\s+/g, '').trim();
-          const r = el.getBoundingClientRect();
-          return r.width >= 30 && r.height >= 20 && el.childElementCount <= 2 && t === '上传封面';
-        });
-        if (wrap) {
-          const r = wrap.getBoundingClientRect();
-          return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-        }
-      }
-      return null;
-    });
-    if (uploadBtnBox) break;
-  }
-
-  if (!uploadBtnBox) {
-    console.warn(`[wxch] ${labelHint}封面弹窗未出现「上传封面」入口`);
-    await human.pressKey('Escape');
-    return false;
-  }
-
-  let attached = false;
-  try {
-    const chooserPromise = page.waitForFileChooser({ timeout: 10_000 });
-    await human.clickBox(uploadBtnBox, { kind: 'button' });
-    const chooser = await chooserPromise;
-    await chooser.setFiles(filePath);
-    attached = true;
-  } catch (e) {
-    console.warn(`[wxch] ${labelHint} fileChooser note:`, String(e?.message || e).slice(0, 100));
-  }
-
-  if (!attached) {
-    await human.pressKey('Escape');
-    return false;
-  }
-
-  await human.pause(2200, 3400, `${labelHint}封面上传与裁剪预览`);
-
-  // Click 「确认」 in `.cover-set-footer`
-  const confirmed = await human.clickWithScroll(
-    () =>
-      evalAllRoots(page, (roots) => {
-        for (const { name, root, offsetX, offsetY } of roots) {
-          if (name === 'document') continue;
-          const btn =
-            root.querySelector('.cover-set-footer button.weui-desktop-btn_primary') ||
-            Array.from(root.querySelectorAll('.weui-desktop-dialog__ft button, .finder-dialog-footer button, button')).find(
-              (b) => /^(确认|确定|完成)$/.test((b.innerText || '').trim()) && !b.disabled && b.getBoundingClientRect().width > 20,
-            );
-          if (btn) {
-            const r = btn.getBoundingClientRect();
-            return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-          }
-        }
-        return null;
-      }),
-    { kind: 'button', step: `wxch_cover_confirm_${slotKind}` },
-  );
-
-  await human.pause(1400, 2200, `${labelHint}封面确认后`);
-  if (!confirmed.ok) {
-    await human.pressKey('Escape');
-    await human.pause(500, 800);
-    return false;
-  }
-  console.log(`WXCH_COVER_SET:${slotKind} (${labelHint} ${ratioHint})`);
-  return true;
-}
-
 async function uploadChannelsCovers() {
   if (!coverVertical && !coverHorizontal) return;
-  console.log('[wxch] 设置视频号自定义封面:', JSON.stringify({ vertical: !!coverVertical, horizontal: !!coverHorizontal }));
-  if (coverVertical) {
-    await uploadSingleChannelsCoverSlot('vertical', coverVertical);
-  }
-  if (coverHorizontal) {
-    await uploadSingleChannelsCoverSlot('horizontal', coverHorizontal);
-  }
+  return runChannelsCoverUploads(page, human, {
+    vertical: coverVertical,
+    horizontal: coverHorizontal,
+    telemetry,
+  });
 }
 
 async function reopenChannelsDraftForReady(needles) {
@@ -768,7 +638,15 @@ try {
     try {
       await uploadChannelsCovers();
     } catch (e) {
-      console.warn('[wxch] 自定义封面设置 note:', String(e?.message || e).slice(0, 120));
+      const msg = String(e?.message || e).slice(0, 120);
+      console.warn('[wxch] 自定义封面设置 note:', msg);
+      telemetry.recordFallback({
+        code: 'COVER_UPLOAD_SLOT_FAILED',
+        severity: 'medium',
+        step: 'wxch_cover_upload',
+        message: `微信视频号自定义封面设置发生异常：${msg}`,
+        recommendation: '请在保留打开的微信视频号编辑页中手动检查并补传封面',
+      });
     }
   }
 
