@@ -825,19 +825,23 @@ try {
 
     let inputFound = false;
     for (let i = 0; i < 30; i++) {
-      inputFound = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('input[type="file"]')).some(
+      inputFound = await page.evaluate((allowFallback) => {
+        if (document.querySelector('.bcc-upload-wrapper input[type="file"]')) return true;
+        if (!allowFallback) return false;
+        return Array.from(document.querySelectorAll('input[type="file"]')).some(
           (inp) => (inp.accept || '').includes('.mp4') || (inp.accept || '').includes('video'),
-        ),
-      );
+        );
+      }, i >= 10);
       if (inputFound) break;
       await human.pause(700, 1100);
     }
     if (!inputFound) continue;
 
-    await human.attachFiles({
+    const attached = await human.attachFiles({
       files: videoPath,
       readOnlyInputSelectors: [
+        '.bcc-upload-wrapper input[type="file"][accept*=".mp4"]',
+        '.bcc-upload-wrapper input[type="file"]',
         'input[type="file"][accept*=".mp4"]',
         'input[type="file"][accept*="video"]',
         'input[type="file"]',
@@ -858,6 +862,7 @@ try {
         }),
       step: 'bili_upload_video',
     });
+    console.log('[bili] upload attached via:', attached.via);
 
     const watchdog = createUploadWatchdog({
       baseTimeoutMs: baseUploadTimeoutMs,

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 import {
   HUMAN_PRESETS,
   resolveHumanConfig,
@@ -787,6 +788,312 @@ test('human_ego: pickBestFileInputIndex and attachFiles disambiguate 1 visible +
   assert.equal(res2.ok, true);
   assert.equal(res2.via, 'cdp_setFileInputFiles:input[type="file"][accept*=".mp4"][1]');
   assert.deepEqual(cdpCalls[2], ['DOM.setFileInputFiles', { nodeId: 202, files: ['/tmp/video-2k.mp4'] }]);
+});
+
+test('human_ego & bilibili_draft: prioritizes .bcc-upload-wrapper and excludes 1x1 clipped / opacity:0 ancestor decoys', async () => {
+  // 1) Verify bilibili_draft.mjs prioritizes `.bcc-upload-wrapper` selectors ahead of generic selectors
+  const biliSrc = fs.readFileSync(path.join(RUNTIME_DIR, 'social', 'bilibili_draft.mjs'), 'utf8');
+  const uploadBlockMatch = biliSrc.match(/readOnlyInputSelectors:\s*\[([\s\S]*?)\r?\n\s*\],[\s\S]*?step:\s*'bili_upload_video'/);
+  assert.ok(uploadBlockMatch, 'expected bili_upload_video readOnlyInputSelectors block');
+  const biliSelectors = [...uploadBlockMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  assert.deepEqual(biliSelectors.slice(0, 2), [
+    '.bcc-upload-wrapper input[type="file"][accept*=".mp4"]',
+    '.bcc-upload-wrapper input[type="file"]',
+  ]);
+  assert.ok(
+    biliSelectors.indexOf('.bcc-upload-wrapper input[type="file"][accept*=".mp4"]') <
+      biliSelectors.indexOf('input[type="file"][accept*=".mp4"]'),
+  );
+
+  // Helper to build a lightweight mock DOM & execute the real serialized page.evaluate fn in node:vm
+  const makeNode = ({ tagName = 'DIV', rect = { width: 100, height: 100 }, style = {}, parent = null, disabled = false } = {}) => ({
+    nodeType: 1,
+    tagName,
+    disabled,
+    parentElement: parent,
+    _style: {
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      overflow: 'visible',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      clip: 'auto',
+      clipPath: 'none',
+      ...style,
+    },
+    getBoundingClientRect() {
+      return { left: 0, top: 0, ...rect };
+    },
+  });
+
+  const makeDomPage = ({ selectorMap, bodyStyle = {}, htmlStyle = {}, chooserResult = null }) => {
+    const html = makeNode({ tagName: 'HTML', rect: { width: 1440, height: 900 }, style: htmlStyle, parent: null });
+    const body = makeNode({ tagName: 'BODY', rect: { width: 1440, height: 900 }, style: bodyStyle, parent: html });
+    const locatorCalls = [];
+    const chooserFiles = [];
+    const evaluatedMatches = new Map();
+
+    const doc = {
+      documentElement: html,
+      body,
+      querySelectorAll(sel) {
+        return selectorMap[sel] || [];
+      },
+      querySelector(sel) {
+        return (selectorMap[sel] || [])[0] || null;
+      },
+    };
+    const win = {
+      innerWidth: 1440,
+      innerHeight: 900,
+      scrollX: 0,
+      scrollY: 0,
+      navigator: { platform: 'Win32' },
+      getComputedStyle(node) {
+        return node._style;
+      },
+    };
+    const page = {
+      _html: html,
+      _body: body,
+      _locatorCalls: locatorCalls,
+      _chooserFiles: chooserFiles,
+      _evaluatedMatches: evaluatedMatches,
+      mouse: {
+        async move() {},
+        async down() {},
+        async up() {},
+        async wheel() {},
+      },
+      async evaluate(fn, arg) {
+        const raw = vm.runInNewContext(`(${fn.toString()})(arg)`, {
+          window: win,
+          document: doc,
+          navigator: win.navigator,
+          arg,
+        });
+        const res = raw === undefined ? undefined : JSON.parse(JSON.stringify(raw));
+        if (typeof arg === 'string' && res && Array.isArray(res.matches)) {
+          evaluatedMatches.set(arg, res.matches);
+        }
+        return res;
+      },
+      locator(sel) {
+        return {
+          first() {
+            return {
+              async setInputFiles(payload) {
+                locatorCalls.push({ sel, idx: 0, via: 'first', payload });
+              },
+            };
+          },
+          nth(idx) {
+            return {
+              async setInputFiles(payload) {
+                locatorCalls.push({ sel, idx, via: 'nth', payload });
+              },
+            };
+          },
+        };
+      },
+      async waitForFileChooser() {
+        if (!chooserResult) return null;
+        return {
+          async setFiles(payload) {
+            chooserFiles.push(payload);
+          },
+        };
+      },
+    };
+    return page;
+  };
+
+  // 2) Live Bilibili DOM topology:
+  //    i=0 (real): display:none inside .bcc-upload-wrapper (960x425) -> visible=false, parentVisible=true
+  //    i=1 (micro-app decoy): display:inline-block (302.8x29.7) inside 0.998x0.998 overflow:hidden wrapper -> visible=false, parentVisible=false
+  const buildBiliNodes = (html, body) => {
+    const bccGrandParent = makeNode({ rect: { width: 960, height: 425 }, parent: body });
+    const bccWrapper = makeNode({ rect: { width: 960, height: 425 }, parent: bccGrandParent });
+    const realInput = makeNode({
+      tagName: 'INPUT',
+      rect: { width: 0, height: 0 },
+      style: { display: 'none' },
+      parent: bccWrapper,
+    });
+
+    const microApp = makeNode({ rect: { width: 1, height: 1 }, style: { overflow: 'hidden' }, parent: body });
+    const decoyWrapper = makeNode({
+      rect: { width: 0.998, height: 0.998 },
+      style: { overflow: 'hidden', overflowX: 'hidden', overflowY: 'hidden' },
+      parent: microApp,
+    });
+    const decoyInput = makeNode({
+      tagName: 'INPUT',
+      rect: { width: 302.8, height: 29.7 },
+      style: { display: 'inline-block' },
+      parent: decoyWrapper,
+    });
+    return { realInput, decoyInput };
+  };
+
+  // 2a) With full bilibiliSelectors, `.bcc-upload-wrapper` matches uniquely and attaches to realInput directly
+  const directSelectors = {};
+  const pDirect = makeDomPage({ selectorMap: directSelectors });
+  const biliA = buildBiliNodes(pDirect._html, pDirect._body);
+  directSelectors['.bcc-upload-wrapper input[type="file"][accept*=".mp4"]'] = [biliA.realInput];
+  directSelectors['.bcc-upload-wrapper input[type="file"]'] = [biliA.realInput];
+  directSelectors['input[type="file"][accept*=".mp4"]'] = [biliA.realInput, biliA.decoyInput];
+  const hDirect = createHumanSession(pDirect, { overrides: { mouse_min_steps: 1, mouse_max_steps: 2 } });
+  const rDirect = await hDirect.attachFiles({
+    files: '/tmp/bili.mp4',
+    readOnlyInputSelectors: biliSelectors,
+    step: 'bili_direct_wrapper',
+  });
+  assert.equal(rDirect.ok, true);
+  assert.equal(rDirect.via, 'setInputFiles:.bcc-upload-wrapper input[type="file"][accept*=".mp4"]');
+  assert.deepEqual(pDirect._locatorCalls, [
+    { sel: '.bcc-upload-wrapper input[type="file"][accept*=".mp4"]', idx: 0, via: 'first', payload: '/tmp/bili.mp4' },
+  ]);
+
+  // 2b) Even when falling back to generic `input[type="file"][accept*=".mp4"]`, decoy i=1 is marked
+  //     visible=false & parentVisible=false -> triggers humanized click on getUploadTriggerBox instead of hijacking decoy!
+  const selectorMapClick = {};
+  const pClick = makeDomPage({ selectorMap: selectorMapClick, chooserResult: true });
+  const biliB = buildBiliNodes(pClick._html, pClick._body);
+  selectorMapClick['input[type="file"][accept*=".mp4"]'] = [biliB.realInput, biliB.decoyInput];
+  let triggerBoxCalled = false;
+  const hClick = createHumanSession(pClick, { overrides: { mouse_min_steps: 1, mouse_max_steps: 2 } });
+  const rClick = await hClick.attachFiles({
+    files: '/tmp/bili.mp4',
+    readOnlyInputSelectors: ['input[type="file"][accept*=".mp4"]'],
+    getUploadTriggerBox: async () => {
+      triggerBoxCalled = true;
+      return { x: 300, y: 260, width: 200, height: 48 };
+    },
+    step: 'bili_generic_trigger',
+  });
+  assert.equal(rClick.ok, true);
+  assert.equal(rClick.via, 'fileChooser_human_click');
+  assert.equal(triggerBoxCalled, true);
+  assert.deepEqual(pClick._chooserFiles, ['/tmp/bili.mp4']);
+  assert.deepEqual(pClick._evaluatedMatches.get('input[type="file"][accept*=".mp4"]'), [
+    { index: 0, visible: false, parentVisible: true, disabled: false },
+    { index: 1, visible: false, parentVisible: false, disabled: false },
+  ]);
+
+  // 2c) If fileChooser does not open (or no trigger box), last-resort picks i=0 (parentVisible=true), NEVER decoy i=1!
+  const selectorMapFallback = {};
+  const pFallback = makeDomPage({ selectorMap: selectorMapFallback, chooserResult: false });
+  const biliC = buildBiliNodes(pFallback._html, pFallback._body);
+  selectorMapFallback['input[type="file"][accept*=".mp4"]'] = [biliC.realInput, biliC.decoyInput];
+  const hFallback = createHumanSession(pFallback, { overrides: { mouse_min_steps: 1, mouse_max_steps: 2 } });
+  const rFallback = await hFallback.attachFiles({
+    files: '/tmp/bili.mp4',
+    readOnlyInputSelectors: ['input[type="file"][accept*=".mp4"]'],
+    step: 'bili_generic_last_resort',
+  });
+  assert.equal(rFallback.ok, true);
+  assert.equal(rFallback.via, 'setInputFiles:input[type="file"][accept*=".mp4"][0]');
+  assert.deepEqual(pFallback._locatorCalls, [
+    { sel: 'input[type="file"][accept*=".mp4"]', idx: 0, via: 'nth', payload: '/tmp/bili.mp4' },
+  ]);
+
+  // 3) Opacity:0 / overflow:clip ancestor excludes decoy, while Douyin/XHS opacity:0 overlay <input> inside visible wrapper stays visible=true
+  //    and body/html overflow:hidden does NOT hide valid inputs
+  const selectorMapOverlay = {};
+  const pOverlay = makeDomPage({
+    selectorMap: selectorMapOverlay,
+    bodyStyle: { overflow: 'hidden' },
+    htmlStyle: { overflow: 'hidden' },
+  });
+  const hiddenModal = makeNode({ rect: { width: 600, height: 400 }, style: { opacity: '0' }, parent: pOverlay._body });
+  const hiddenModalParent = makeNode({ rect: { width: 300, height: 100 }, parent: hiddenModal });
+  const opacityDecoyInput = makeNode({
+    tagName: 'INPUT',
+    rect: { width: 200, height: 40 },
+    style: { display: 'inline-block' },
+    parent: hiddenModalParent,
+  });
+
+  const clipAncestor = makeNode({
+    rect: { width: 1.5, height: 300 },
+    style: { overflowX: 'clip' },
+    parent: pOverlay._body,
+  });
+  const clipParent = makeNode({ rect: { width: 200, height: 40 }, parent: clipAncestor });
+  const clipDecoyInput = makeNode({
+    tagName: 'INPUT',
+    rect: { width: 200, height: 40 },
+    style: { display: 'inline-block' },
+    parent: clipParent,
+  });
+
+  const visibleDropzone = makeNode({
+    rect: { width: 420, height: 240 },
+    style: { overflow: 'hidden', opacity: '1' },
+    parent: pOverlay._body,
+  });
+  const overlayRealInput = makeNode({
+    tagName: 'INPUT',
+    rect: { width: 420, height: 240 },
+    style: { opacity: '0' },
+    parent: visibleDropzone,
+  });
+  selectorMapOverlay['input[type="file"][accept*="video"]'] = [opacityDecoyInput, clipDecoyInput, overlayRealInput];
+
+  const hOverlay = createHumanSession(pOverlay, { overrides: { mouse_min_steps: 1, mouse_max_steps: 2 } });
+  const rOverlay = await hOverlay.attachFiles({
+    files: '/tmp/douyin.mp4',
+    readOnlyInputSelectors: ['input[type="file"][accept*="video"]'],
+    step: 'dy_overlay_vs_decoys',
+  });
+  assert.equal(rOverlay.ok, true);
+  assert.equal(rOverlay.via, 'setInputFiles:input[type="file"][accept*="video"][2]');
+  assert.deepEqual(pOverlay._evaluatedMatches.get('input[type="file"][accept*="video"]'), [
+    { index: 0, visible: false, parentVisible: false, disabled: false },
+    { index: 1, visible: false, parentVisible: false, disabled: false },
+    { index: 2, visible: true, parentVisible: true, disabled: false },
+  ]);
+
+  // 4) Non-clipping 1x1 wrapper (overflow: visible) must NOT falsely hide a visible input
+  const selectorMapNonClip = {};
+  const pNonClip = makeDomPage({ selectorMap: selectorMapNonClip });
+  const nonClipWrapper = makeNode({
+    rect: { width: 1, height: 1 },
+    style: { overflow: 'visible', opacity: '1' },
+    parent: pNonClip._body,
+  });
+  const nonClipInput = makeNode({
+    tagName: 'INPUT',
+    rect: { width: 220, height: 36 },
+    style: { display: 'inline-block' },
+    parent: nonClipWrapper,
+  });
+  const hiddenParent = makeNode({
+    rect: { width: 1, height: 1 },
+    style: { overflowY: 'hidden', opacity: '1' },
+    parent: pNonClip._body,
+  });
+  const hiddenInput = makeNode({
+    tagName: 'INPUT',
+    rect: { width: 220, height: 36 },
+    style: { display: 'inline-block' },
+    parent: hiddenParent,
+  });
+  selectorMapNonClip['input[type="file"][accept*="video"]'] = [hiddenInput, nonClipInput];
+  const hNonClip = createHumanSession(pNonClip, { overrides: { mouse_min_steps: 1, mouse_max_steps: 2 } });
+  const rNonClip = await hNonClip.attachFiles({
+    files: '/tmp/nonclip.mp4',
+    readOnlyInputSelectors: ['input[type="file"][accept*="video"]'],
+    step: 'non_clipping_wrapper_preserved',
+  });
+  assert.equal(rNonClip.ok, true);
+  assert.equal(rNonClip.via, 'setInputFiles:input[type="file"][accept*="video"][1]');
+  assert.deepEqual(pNonClip._evaluatedMatches.get('input[type="file"][accept*="video"]'), [
+    { index: 0, visible: false, parentVisible: false, disabled: false },
+    { index: 1, visible: true, parentVisible: true, disabled: false },
+  ]);
 });
 
 test('ego_dom: scoreHotspotRelevance blocks unrelated single-entity Douyin hotspots (Issue #7.4 regression)', () => {

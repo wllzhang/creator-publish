@@ -867,24 +867,60 @@ export function createHumanSession(page, { preset = 'default', telemetry = null,
     const inspectMatches = (sel) =>
       page
         .evaluate((s) => {
-          const isElVisible = (el) => {
+          const isDocRoot = (node) =>
+            node === document.documentElement ||
+            node === document.body ||
+            (typeof node?.tagName === 'string' && /^(HTML|BODY)$/i.test(node.tagName));
+          const isZeroOpacity = (st) => {
+            const raw = st?.opacity;
+            if (raw == null) return false;
+            const trimmed = String(raw).trim();
+            if (!trimmed) return false;
+            const num = Number(trimmed);
+            return Number.isFinite(num) && num <= 0;
+          };
+          const isOverflowClipped = (st) =>
+            /(hidden|clip)/i.test(String(st?.overflow || '')) ||
+            /(hidden|clip)/i.test(String(st?.overflowX || '')) ||
+            /(hidden|clip)/i.test(String(st?.overflowY || ''));
+          const isCssClipZero = (st) => {
+            const clip = String(st?.clip || '').trim();
+            if (/^rect\(\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*,\s*0(?:px)?\s*\)$/i.test(clip)) return true;
+            const clipPath = String(st?.clipPath || '').trim();
+            if (/^inset\(\s*(?:50|100)%/i.test(clipPath)) return true;
+            return false;
+          };
+          const isCollapsedClipped = (node, st) => {
+            if (!isOverflowClipped(st)) return false;
+            const cr = node.getBoundingClientRect();
+            return cr.width <= 2 || cr.height <= 2;
+          };
+          const isElVisible = (el, checkSelfContainer = false) => {
             if (!el) return false;
             const r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return false;
             for (let cur = el; cur && cur.nodeType === 1; cur = cur.parentElement) {
               const st = window.getComputedStyle(cur);
-              if (st.display === 'none' || st.visibility === 'hidden') return false;
+              if (st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse') {
+                return false;
+              }
+              const checkContainer = cur !== el || checkSelfContainer;
+              if (checkContainer && !isDocRoot(cur)) {
+                if (isZeroOpacity(st) || isCollapsedClipped(cur, st) || isCssClipZero(st)) {
+                  return false;
+                }
+              }
             }
             return true;
           };
           const collect = (root) =>
             Array.from(root.querySelectorAll(s)).map((el, index) => {
               const st = window.getComputedStyle(el);
-              const hiddenSelf = st.display === 'none' || st.visibility === 'hidden';
+              const hiddenSelf = st.display === 'none' || st.visibility === 'hidden' || st.visibility === 'collapse';
               const rect = el.getBoundingClientRect();
-              const visible = !hiddenSelf && rect.width > 0 && rect.height > 0 && isElVisible(el);
+              const visible = !hiddenSelf && rect.width > 0 && rect.height > 0 && isElVisible(el, false);
               const parent = el.parentElement;
-              const parentVisible = Boolean(parent && isElVisible(parent));
+              const parentVisible = Boolean(parent && isElVisible(parent, true));
               return {
                 index,
                 visible,
