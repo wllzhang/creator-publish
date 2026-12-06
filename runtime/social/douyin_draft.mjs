@@ -31,8 +31,12 @@ import {
 } from '../lib/ego_dom.mjs';
 import { declareDouyinAiGenerated } from '../lib/ai_declare.mjs';
 
+import { guardDouyinStash } from '../lib/douyin_stash.mjs';
+import { assertSupportedMode } from '../lib/social_modes.mjs';
+
 const { job } = loadJob();
 const mode = job.mode || 'ready';
+assertSupportedMode('douyin', mode, job.submit);
 const videoPath = abs(job.video);
 const rawTitle = String(job.title || '').trim();
 const titleChars = Array.from(rawTitle);
@@ -650,37 +654,6 @@ async function associateDouyinHotspotAndActivity(page, human) {
   }
 }
 
-async function dismissResumeBanner(page, human) {
-  const getGiveUpBox = () =>
-    page.evaluate(() => {
-      const body = document.body?.innerText || '';
-      if (!/上次未发布的视频/.test(body)) return null;
-      const giveUp = Array.from(document.querySelectorAll('span, a, button, div')).find(
-        (el) => el.childElementCount === 0 && (el.innerText || '').replace(/\s+/g, '').trim() === '放弃' && el.offsetWidth > 0,
-      );
-      if (!giveUp) return null;
-      const r = giveUp.getBoundingClientRect();
-      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-    });
-
-  const clicked = await human.clickWithScroll(getGiveUpBox, { kind: 'button', step: 'dy_dismiss_resume_banner' });
-  if (clicked.ok) {
-    console.log('[dy] 检测到上次暂存草稿横幅，已拟人点击「放弃」开始新上传');
-    await human.pause(750, 1250);
-    const getConfirmBox = () =>
-      page.evaluate(() => {
-        const ok = Array.from(document.querySelectorAll('[role="dialog"] button, [class*="modal"] button, button')).find(
-          (b) => /^(确定|确认|放弃)$/.test((b.innerText || '').replace(/\s+/g, '').trim()) && b.offsetWidth > 0,
-        );
-        if (!ok) return null;
-        const r = ok.getBoundingClientRect();
-        return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-      });
-    await human.clickWithScroll(getConfirmBox, { kind: 'button', step: 'dy_confirm_discard_banner' });
-    await human.pause(750, 1250);
-  }
-}
-
 async function uploadDouyinVideoWithRetry(page, human, filePath) {
   const maxAttempts = Number(process.env.DOUYIN_UPLOAD_RETRIES || 3);
   const baseUploadTimeoutMs = Number(job.uploadTimeoutMs || process.env.DOUYIN_UPLOAD_TIMEOUT_MS || 600_000);
@@ -700,8 +673,8 @@ async function uploadDouyinVideoWithRetry(page, human, filePath) {
       await human.pause(2400, 4100, '重试上传页加载');
     }
 
-    await dismissResumeBanner(page, human);
 
+    await guardDouyinStash(page, human, attempt === 1 && job.replaceStash === true);
     let inputReady = false;
     for (let i = 0; i < 20; i++) {
       inputReady = await page.evaluate(() => document.querySelectorAll('input[type="file"]').length > 0);
@@ -713,6 +686,7 @@ async function uploadDouyinVideoWithRetry(page, human, filePath) {
       continue;
     }
 
+    await guardDouyinStash(page, human, false);
     const attached = await human.attachFiles({
       files: filePath,
       readOnlyInputSelectors: [
@@ -850,6 +824,8 @@ const spaceCtx = await openPublishTab({
 });
 const { task, page, existingLabels } = spaceCtx;
 const telemetry = createTelemetryReporter({
+  runId: job.runId,
+  profileId: job.profileId,
   platform: 'douyin',
   mode,
   spaceId: spaceCtx.spaceId,
@@ -1349,6 +1325,12 @@ try {
       resultFile: job.resultFile,
     });
   }
+} catch (error) {
+  if (/^DOUYIN_(EXISTING_STASH|STASH_)/.test(error.message)) {
+    handoffForUser = true;
+    telemetry.emitReport({ status: 'existing_stash', url: await page.url(), resultFile: job.resultFile });
+  }
+  throw error;
 } finally {
   await finalizePublishTab({
     task,

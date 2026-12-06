@@ -485,7 +485,7 @@ export function parseReportFromOutput(text) {
 /**
  * Stateful execution telemetry collector & reporter for a single publishing run.
  */
-export function createTelemetryReporter({ platform, mode, spaceId = null, spaceName = null, pageLabel = null } = {}) {
+export function createTelemetryReporter({ platform, mode, runId = null, profileId = null, spaceId = null, spaceName = null, pageLabel = null } = {}) {
   const behavioralFallbacks = [];
   let fingerprintAudit = {
     status: 'not_run',
@@ -516,6 +516,8 @@ export function createTelemetryReporter({ platform, mode, spaceId = null, spaceN
   function buildReport({ status = 'ok', url = '', draftBackedUp = false, extra = {} } = {}) {
     return {
       platform,
+      runId,
+      profileId,
       mode,
       status,
       spaceId,

@@ -5,10 +5,11 @@
  * STRICT SAFETY GATE:
  *   Never clicks X's Post/Publish button (`tweetButton` / `tweetButtonInline`).
  *   - Step A: Closes composer -> Save to `/compose/post/unsent/drafts` -> verifies draft persisted.
- *   - Step B (`mode=ready` default): Clicks the top matching draft in `/unsent/drafts` to reopen
+ *   - Step B (`mode=ready` default): Clicks the uniquely added matching draft in `/unsent/drafts` to reopen
  *     the filled composer and leaves the tab open for user review and final Post click!
  *   - `mode=draft`: Keeps or closes tab per `keepOpen`.
  */
+import { xContentMatches, draftUrls, readSavedDraftId, inspectDraftList, uniqueNewDraft } from '../lib/draft_list.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadJob, abs } from '../lib/load_job.mjs';
@@ -274,64 +275,6 @@ async function clickComposerCloseAndSave(page, human) {
   throw new Error('X_SAVE_CONFIRM_NOT_FOUND');
 }
 
-async function openUnsentDraftsAndOptionallyReopen(page, human, expectedText, shouldReopen) {
-  await human.pause(1400, 2400, '等待草稿落库');
-  if (!(await page.url()).includes('/unsent/drafts')) {
-    await page
-      .goto('https://x.com/compose/post/unsent/drafts', { waitUntil: 'domcontentloaded', timeout: 45_000 })
-      .catch(() => {});
-  }
-  const snippet = String(expectedText || '').replace(/\s+/g, ' ').trim().slice(0, 24);
-
-  let summary = null;
-  const start = Date.now();
-  while (Date.now() - start < 15_000) {
-    summary = await page.evaluate((snip) => {
-      const dlg = document.querySelector('[role="dialog"]');
-      const root = dlg || document.body;
-      const hasEmptyState = Boolean(root?.querySelector('[data-testid="emptyState"]'));
-      const dialogText = (root?.innerText || '').replace(/\s+/g, ' ').trim();
-      const rowEls = Array.from(
-        (dlg || document).querySelectorAll('[data-testid="unsentTweet"], [role="listitem"], [role="button"], button'),
-      ).filter((el) => {
-        if (el.closest('[role="tablist"]')) return false;
-        const tid = el.getAttribute('data-testid') || '';
-        if (['app-bar-back', 'app-bar-close', 'unsentButton'].includes(tid)) return false;
-        const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-        if (!t && !el.querySelector('img, video, svg')) return false;
-        if (/^(Edit|Done|Delete|Select all|Deselect all|编辑|完成|删除|全选|取消全选)$/i.test(t)) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 120 && r.height >= 36;
-      });
-      const hit = rowEls.find((el) => snip && (el.innerText || '').includes(snip)) || rowEls[0] || null;
-      const hr = hit ? hit.getBoundingClientRect() : null;
-      return {
-        url: location.href,
-        hasDialog: Boolean(dlg),
-        hasEmptyState,
-        draftCount: rowEls.length,
-        snippetMatched: Boolean(snip && dialogText.includes(snip)),
-        firstRowBox: hr && hr.width > 0 ? { x: hr.left, y: hr.top, width: hr.width, height: hr.height } : null,
-      };
-    }, snippet);
-    if (summary.hasDialog && !summary.hasEmptyState && (summary.draftCount > 0 || summary.snippetMatched)) {
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 700));
-  }
-
-  let reopened = false;
-  if (shouldReopen && summary?.firstRowBox) {
-    await human.pause(450, 800, '重新打开刚存X草稿');
-    await human.clickBox(summary.firstRowBox, { kind: 'button' });
-    await human.pause(1200, 2000, '等待发帖框恢复');
-    reopened = await page.evaluate(() =>
-      Boolean(document.querySelector('[role="dialog"] [data-testid="tweetTextarea_0"], [data-testid="tweetTextarea_0"]')),
-    );
-  }
-  return { summary, reopened };
-}
-
 const spaceCtx = await openPublishTab({
   spaceName: job.spaceName,
   spaceId: job.spaceId,
@@ -340,6 +283,8 @@ const spaceCtx = await openPublishTab({
 });
 const { task, page, existingLabels } = spaceCtx;
 const telemetry = createTelemetryReporter({
+  runId: job.runId,
+  profileId: job.profileId,
   platform: 'x',
   mode,
   spaceId: spaceCtx.spaceId,
@@ -351,6 +296,7 @@ const human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag
 let handoffForUser = false;
 
 try {
+  const before = await inspectDraftList(page, 'x');
   await page.goto('https://x.com/compose/post', { waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
   await suppressNativeFileDialog(page);
   await human.pause(1500, 2600, 'X发帖页加载');
@@ -381,25 +327,31 @@ try {
   // STRICT SAFETY GATE: NEVER click tweetButton / tweetButtonInline.
   await clickComposerCloseAndSave(page, human);
 
-  const { summary: draftSummary, reopened } = await openUnsentDraftsAndOptionallyReopen(
-    page,
-    human,
-    postText,
-    mode === 'ready',
-  );
-  await safeShot(page, path.join(shotDir, mode === 'ready' ? 'x_ready_open.png' : 'x_after_draft.png'));
-  if (!draftSummary || (draftSummary.hasEmptyState && !draftSummary.snippetMatched && draftSummary.draftCount === 0)) {
-    throw new Error('X_DRAFT_NOT_FOUND_IN_UNSENT_DRAFTS');
+  const expected = postText.replace(/\s+/g, ' ').trim();
+  const savedId = await readSavedDraftId(page);
+  const after = await inspectDraftList(page, 'x');
+  const target = uniqueNewDraft(before, after, [expected.slice(0, 24)], savedId);
+  let reopened = false;
+  if (mode === 'ready' && target) {
+    const click = await human.clickWithScroll(async () => {
+      const rows = await inspectDraftList(page, 'x', { navigate: false });
+      const current = uniqueNewDraft(before, rows, [expected.slice(0, 24)], savedId);
+      return current && current.id === target.id && current.text === target.text ? current.row : null;
+    }, { kind: 'button', step: 'x_reopen_draft' });
+    await human.pause(1200, 2000, '等待发帖框恢复');
+    reopened = click.ok && await page.evaluate(xContentMatches, {text: expected, video: Boolean(videoPath), imageCount: images.length});
+    if (!reopened) await page.goto(draftUrls.x);
   }
-
-  console.log('X_DRAFT_SAVED', JSON.stringify({ draftCount: draftSummary.draftCount, reopened }));
-  console.log('spaceId', task.spaceId);
+  const verified = mode === 'ready' ? reopened : Boolean(target);
+  handoffForUser = !verified;
+  await safeShot(page, path.join(shotDir, reopened ? 'x_ready_open.png' : 'x_after_draft.png'));
   telemetry.emitReport({
-    status: mode === 'ready' ? (reopened ? 'ready_reopened' : 'ready_draft_list_fallback') : 'draft_saved',
+    status: verified ? (reopened ? 'ready_reopened' : 'draft_saved') : 'draft_unconfirmed',
     url: await page.url(),
-    draftBackedUp: true,
+    draftBackedUp: verified,
     resultFile: job.resultFile,
   });
+  if (!verified) throw new Error('X_DRAFT_UNCONFIRMED');
 } finally {
   await finalizePublishTab({
     task,

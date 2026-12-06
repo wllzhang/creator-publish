@@ -12,6 +12,7 @@ allowed_modes: [draft, submit]
 
 | field | required | notes |
 |---|---|---|
+| draft-id | for ambiguous or already-submitted titles | Kindle manuscript ID from its title-setup URL. Resumes the identified draft or reports its existing review state. |
 | profileId | yes | ego profile |
 | epub | yes | absolute path |
 | cover | yes | absolute path |

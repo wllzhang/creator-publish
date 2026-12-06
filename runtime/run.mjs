@@ -22,6 +22,8 @@ import { spawnSync } from 'node:child_process';
 import { parseArgs, need } from './lib/cli_args.mjs';
 import { runEgoMjs, tmpJoin } from './lib/ego_util.mjs';
 
+import { exportJson, readOwnedReceipt } from './lib/run_files.mjs';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 const SOCIAL = {
@@ -141,30 +143,34 @@ if (!ALL.has(platform)) {
 const forwarded = forwardArgv();
 
 if (SOCIAL[platform]) {
-  const jobOut = path.resolve(args.out || tmpJoin(`creator-publish-${platform}-job.json`));
-  const writeArgs = forwarded.filter((a, i, arr) => {
-    if (a === '--out') return false;
-    if (i > 0 && arr[i - 1] === '--out') return false;
-    return true;
-  });
-  writeArgs.push('--platform', platform, '--out', jobOut);
-  const w = runNode(path.join(HERE, 'write_job.mjs'), writeArgs);
-  if (w !== 0) process.exit(w);
-  let egoTimeoutMs = 2_100_000;
+  const dir = fs.mkdtempSync(tmpJoin('creator-publish-'));
+  const jobOut = path.join(dir, 'job.json');
+  const receipt = path.join(dir, 'receipt.json');
   try {
-    const writtenJob = JSON.parse(fs.readFileSync(jobOut, 'utf8'));
-    if (Number.isFinite(writtenJob?.uploadTimeoutMs) && writtenJob.uploadTimeoutMs > 0) {
-      egoTimeoutMs = Math.max(egoTimeoutMs, writtenJob.uploadTimeoutMs + 600_000);
+    const writeArgs = [...forwarded, '--platform', platform, '--out', jobOut, '--result-file', receipt];
+    const assembled = runNode(path.join(HERE, 'write_job.mjs'), writeArgs);
+    if (assembled) {
+      process.exitCode = assembled;
+    } else {
+      const job = JSON.parse(fs.readFileSync(jobOut, 'utf8'));
+      if (args.out) exportJson(path.resolve(args.out), { ...job, resultFile: args['result-file'] ? path.resolve(args['result-file']) : null });
+      const code = runEgoMjs(path.join(HERE, SOCIAL[platform]), {
+        timeoutMs: Math.max(2_100_000, (job.uploadTimeoutMs || 0) + 600_000),
+        env: { CREATOR_PUBLISH_JOB: jobOut },
+      });
+      process.exitCode = code;
+      if (!code || fs.existsSync(receipt)) {
+        const report = readOwnedReceipt(receipt, job);
+        if (args['result-file']) exportJson(path.resolve(args['result-file']), report);
+      }
     }
-  } catch {
-    /* keep default */
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode ||= 1;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
-  process.exit(
-    runEgoMjs(path.join(HERE, SOCIAL[platform]), {
-      timeoutMs: egoTimeoutMs,
-      env: { CREATOR_PUBLISH_JOB: jobOut },
-    }),
-  );
+  process.exit(process.exitCode);
 }
 
 if (NOVEL[platform]) {

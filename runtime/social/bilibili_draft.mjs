@@ -777,6 +777,8 @@ const spaceCtx = await openPublishTab({
 const { task, existingLabels } = spaceCtx;
 let page = spaceCtx.page;
 const telemetry = createTelemetryReporter({
+  runId: job.runId,
+  profileId: job.profileId,
   platform: 'bilibili',
   mode,
   spaceId: spaceCtx.spaceId,

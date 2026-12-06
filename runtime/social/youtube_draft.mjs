@@ -369,6 +369,8 @@ const spaceCtx = await openPublishTab({
 });
 const { task, page, existingLabels } = spaceCtx;
 const telemetry = createTelemetryReporter({
+  runId: job.runId,
+  profileId: job.profileId,
   platform: 'youtube',
   mode,
   spaceId: spaceCtx.spaceId,

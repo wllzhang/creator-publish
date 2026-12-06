@@ -7,6 +7,7 @@
  *   → 保留编辑页移交用户核对并点击「发表」。
  * - mode=draft：存草稿并核验后按 keepOpen 决定关闭或留页。
  */
+import { channelsContentMatches, draftUrls, readSavedDraftId, inspectDraftList, uniqueNewDraft } from '../lib/draft_list.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { loadJob, abs } from '../lib/load_job.mjs';
@@ -84,6 +85,8 @@ const spaceCtx = await openPublishTab({
 const { task, existingLabels } = spaceCtx;
 let page = spaceCtx.page;
 const telemetry = createTelemetryReporter({
+  runId: job.runId,
+  profileId: job.profileId,
   platform: 'weixin_channels',
   mode,
   spaceId: spaceCtx.spaceId,
@@ -472,118 +475,17 @@ async function uploadChannelsCovers() {
   });
 }
 
-async function reopenChannelsDraftForReady(needles) {
-  console.log('[wxch] mode=ready: 正在从视频号草稿箱重新打开刚存草稿编辑页...');
-  if (!/draftListManager/.test(await page.url())) {
-    await page
-      .goto('https://channels.weixin.qq.com/platform/post/draftListManager', { waitUntil: 'load' })
-      .catch(() => {});
-  }
-
-  // Wait for wujie-shadow draft rows (`.post-draft-item` inside `.post-list-body`) to render
-  let targetRowBox = null;
-  for (let i = 0; i < 20; i++) {
-    targetRowBox = await evalAllRoots(
-      page,
-      (roots, nList) => {
-        for (const { name, root, offsetX, offsetY } of roots) {
-          if (name === 'document') continue;
-          const rows = Array.from(
-            root.querySelectorAll('.post-draft-item, .draft-list-wrapper .post-list-body > *, .post-list-body'),
-          ).filter((el) => {
-            const r = el.getBoundingClientRect();
-            return r.width > 120 && r.height > 40;
-          });
-          if (!rows.length) continue;
-          const matched = rows.find((row) => nList.some((n) => n && (row.innerText || '').includes(n))) || rows[0];
-          const r = matched.getBoundingClientRect();
-          return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-        }
-        return null;
-      },
-      needles,
-    );
-    if (targetRowBox) break;
-    await human.pause(700, 1000);
-  }
-
-  if (!targetRowBox) {
-    console.warn('[wxch] 草稿箱未找到草稿行，保留草稿箱列表页供人工打开');
-    return false;
-  }
-
-  // Hover matched row so WeChat Channels reveals the `.opr-item` edit icon (`svg.icon-edit`)!
-  const hoverX = Math.min(700, targetRowBox.x + targetRowBox.width * 0.4);
-  const hoverY = targetRowBox.y + Math.min(55, targetRowBox.height * 0.5);
-  await human.moveTo(hoverX, hoverY);
-  await human.pause(600, 950, '悬停视频号草稿行显示编辑图标');
-
+async function reopenChannelsDraftForReady(before, needles, target, expectedBody, savedId) {
+  const { x, y, width, height } = target.row;
+  await human.moveTo(x + width * 0.4, y + height * 0.5);
   const beforeTabs = await snapshotSpaceTabs(task);
-  const clickedEdit = await human.clickWithScroll(
-    () =>
-      evalAllRoots(
-        page,
-        (roots, nList) => {
-          for (const { name, root, offsetX, offsetY } of roots) {
-            if (name === 'document') continue;
-            const rows = Array.from(
-              root.querySelectorAll('.post-draft-item, .draft-list-wrapper .post-list-body > *, .post-list-body'),
-            ).filter((el) => el.getBoundingClientRect().width > 120 && el.getBoundingClientRect().height > 40);
-            const matched = rows.find((row) => nList.some((n) => n && (row.innerText || '').includes(n))) || rows[0];
-            if (!matched) continue;
-            // Live-verified selector: `.opr-item` containing `svg.icon-edit` (NEVER `weui-icon-outlined-delete`!)
-            const oprItems = Array.from(matched.querySelectorAll('.opr-item'));
-            const editItem =
-              oprItems.find(
-                (el) =>
-                  (el.querySelector('svg.icon-edit, use[href="#icon-edit"], use[xlink\\:href="#icon-edit"]') ||
-                    /icon-edit/.test(el.innerHTML)) &&
-                  !/delete/i.test(el.innerHTML),
-              ) ||
-              oprItems.find((el) => !/delete/i.test(el.innerHTML) && el.getBoundingClientRect().width > 10);
-            if (editItem) {
-              const r = editItem.getBoundingClientRect();
-              if (r.width > 10 && r.height > 10) {
-                return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-              }
-            }
-          }
-          return null;
-        },
-        needles,
-      ),
-    {
-      kind: 'button',
-      step: 'wxch_reopen_draft_edit',
-      fallbackFn: () =>
-        evalAllRoots(
-          page,
-          (roots, nList) => {
-            for (const { name, root } of roots) {
-              if (name === 'document') continue;
-              const rows = Array.from(
-                root.querySelectorAll('.post-draft-item, .draft-list-wrapper .post-list-body > *, .post-list-body'),
-              );
-              const matched = rows.find((row) => nList.some((n) => n && (row.innerText || '').includes(n))) || rows[0];
-              const editItem = Array.from(matched?.querySelectorAll('.opr-item') || []).find(
-                (el) => /icon-edit/.test(el.innerHTML) && !/delete/i.test(el.innerHTML),
-              );
-              if (editItem) {
-                editItem.click(); // @fingerprint-fallback: wujie shadowRoot draft edit icon fallback
-                return true;
-              }
-            }
-            return false;
-          },
-          needles,
-        ),
-    },
-  );
-
-  if (!clickedEdit.ok) {
-    console.warn('[wxch] 未定位到草稿编辑图标（svg.icon-edit），保留草稿箱列表页供人工打开');
-    return false;
-  }
+  const clickedEdit = await human.clickWithScroll(async () => {
+    const rows = await inspectDraftList(page, 'weixin_channels', { navigate: false });
+    const current = uniqueNewDraft(before, rows, needles, savedId);
+    if (!current || current.id !== target.id || current.text !== target.text) return null;
+    return current.edit;
+  }, { kind: 'button', step: 'wxch_reopen_draft_edit' });
+  if (!clickedEdit.ok) return false;
 
   const popupPage = await adoptNewTabIfOpened(task, beforeTabs, { waitMs: 3500 });
   if (popupPage) {
@@ -594,14 +496,7 @@ async function reopenChannelsDraftForReady(needles) {
 
   for (let i = 0; i < 25; i++) {
     await human.pause(700, 1100);
-    const ready = await evalAllRoots(page, (roots) => {
-      for (const { root } of roots) {
-        if (root.querySelector('input[placeholder*="短标题"], .post-desc-box [contenteditable="true"], .input-editor')) {
-          return true;
-        }
-      }
-      return false;
-    }).catch(() => false);
+    const ready = await evalAllRoots(page, channelsContentMatches, {title: shortTitle, body: expectedBody, post: postContent}).catch(() => false);
     if (ready) {
       await human.pause(1200, 2000, '视频号草稿编辑页就绪');
       return true;
@@ -611,6 +506,7 @@ async function reopenChannelsDraftForReady(needles) {
 }
 
 try {
+  const before = await inspectDraftList(page, 'weixin_channels');
   await page.goto('https://channels.weixin.qq.com/platform/post/create', { waitUntil: 'load' }).catch(() => {});
   await suppressNativeFileDialog(page);
   await human.pause(3200, 5200, '创建页加载');
@@ -1003,6 +899,14 @@ try {
     throw new Error('WEIXIN_CHANNELS_SAVE_DRAFT_DISABLED');
   }
 
+  const expectedBody = await evalAllRoots(page, roots => {
+    for (const {root} of roots) {
+      const editor = root.querySelector('.post-desc-box [contenteditable="true"], .input-editor');
+      if (editor) return editor.innerText.trim();
+    }
+    return null;
+  });
+
   // Step A: Save draft FIRST via humanized click
   const clicked = await human.clickWithScroll(
     () =>
@@ -1066,95 +970,17 @@ try {
     { kind: 'button', step: 'wxch_dismiss_save_dialog' },
   );
 
-  let saved = false;
-  let lastErr = '';
-  for (let w = 0; w < 20; w++) {
-    await human.pause(600, 950);
-    const state = await evalAllRoots(
-      page,
-      (roots, expectTitle) => {
-        const toastNodes = [];
-        for (const { root } of roots) {
-          for (const el of Array.from(
-            root.querySelectorAll('[class*="toast"], [class*="message"], [class*="tips"], .weui-desktop-tips'),
-          )) {
-            const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-            if (t && el.getBoundingClientRect().height > 0) toastNodes.push(t);
-          }
-        }
-        const toast = toastNodes.join(' | ');
-        const href = location.href || '';
-        const text = roots
-          .map((r) => {
-            const el = r.root.body || r.root;
-            return el.innerText || el.textContent || '';
-          })
-          .join('\n')
-          .slice(0, 12000);
-        const hasErr = /不成功|失败|超过\d+字|限制/.test(toast);
-        const toastOk = !hasErr && /草稿.*成功|保存成功|已保存至草稿|成功保存/.test(toast);
-        const leftCreate = /draftListManager|草稿箱/.test(href) || !/post\/create/.test(href);
-        const titleSeen = expectTitle && text.includes(expectTitle);
-        return { toast, hasErr, toastOk, leftCreate, titleSeen, href };
-      },
-      shortTitle,
-    );
-    if (state.hasErr) {
-      lastErr = state.toast;
-      console.warn('WEIXIN_CHANNELS_SAVE_WARNING:', state.toast);
-      continue;
-    }
-    if (state.toastOk || (state.leftCreate && state.titleSeen)) {
-      saved = true;
-      console.log('WEIXIN_CHANNELS_DRAFT_SAVED', JSON.stringify(state));
-      break;
-    }
-  }
-
-  const listNeedle = (postContent || (topics.length ? topics[0] : shortTitle)).replace(/\s+/g, ' ').trim().slice(0, 16);
-  const needles = [shortTitle, listNeedle, ...topics.map((t) => '#' + t)];
-
-  if (!/draftListManager/.test(await page.url())) {
-    await page
-      .goto('https://channels.weixin.qq.com/platform/post/draftListManager', { waitUntil: 'load' })
-      .catch(() => {});
-  }
-
-  // Poll up to ~18s for wujie-app draftListManager micro-frontend to mount & verify saved draft
-  if (!saved) {
-    for (let i = 0; i < 18; i++) {
-      await human.pause(750, 1100, i === 0 ? '核验草稿箱' : '');
-      const inList = await evalAllRoots(
-        page,
-        (roots, ns) => {
-          const text = roots
-            .filter((r) => r.name !== 'document')
-            .map((r) => {
-              const el = r.root.body || r.root;
-              return el.innerText || el.textContent || '';
-            })
-            .join('\n');
-          return text.trim().length > 20 && ns.some((n) => n && text.includes(n));
-        },
-        needles,
-      ).catch(() => false);
-      if (inList) {
-        saved = true;
-        console.log('WEIXIN_CHANNELS_DRAFT_VERIFIED_IN_LIST:', listNeedle || shortTitle);
-        break;
-      }
-    }
-  }
-
-  await safeShot(page, path.join(shotDir, 'channels_after_draft.png'));
-  console.log(saved ? 'WEIXIN_CHANNELS_DRAFT_DONE' : 'WEIXIN_CHANNELS_DRAFT_UNCONFIRMED');
-  if (!saved) {
-    throw new Error(`WEIXIN_CHANNELS_DRAFT_NOT_SAVED: ${lastErr || 'not found in draftListManager'}`);
-  }
-
-  // Step B (mode=ready): Reopen the saved draft into the edit tab + re-apply non-persisted fields!
+  const needles = [shortTitle, postContent.replace(/\s+/g, ' ').trim().slice(0, 24)];
+  const savedId = await readSavedDraftId(page);
+  const after = await inspectDraftList(page, 'weixin_channels');
+  const target = uniqueNewDraft(before, after, needles, savedId);
+  if (!target) handoffForUser = true;
   if (mode === 'ready') {
-    const reopened = await reopenChannelsDraftForReady(needles);
+    const reopened = target && await reopenChannelsDraftForReady(before, needles, target, expectedBody, savedId);
+    if (!reopened) {
+      handoffForUser = true;
+      await page.goto(draftUrls.weixin_channels);
+    }
     if (reopened) {
       // Ensure 「声明原创」 & 「视频标注」 (AI disclosure) are active on reopened draft!
       if (job.noOriginal !== true) {
@@ -1177,20 +1003,21 @@ try {
     console.log(reopened ? 'WEIXIN_CHANNELS_READY_REOPENED' : 'WEIXIN_CHANNELS_READY_DRAFT_LIST_FALLBACK');
     console.log('spaceId', task.spaceId);
     telemetry.emitReport({
-      status: reopened ? 'ready_reopened' : 'ready_draft_list_fallback',
+      status: reopened ? 'ready_reopened' : 'draft_unconfirmed',
       url: await page.url(),
-      draftBackedUp: true,
+      draftBackedUp: Boolean(reopened),
       resultFile: job.resultFile,
     });
   } else {
     console.log('spaceId', task.spaceId);
     telemetry.emitReport({
-      status: 'draft_saved',
+      status: target ? 'draft_saved' : 'draft_unconfirmed',
       url: await page.url(),
-      draftBackedUp: true,
+      draftBackedUp: Boolean(target),
       resultFile: job.resultFile,
     });
   }
+  if (handoffForUser) throw new Error('WEIXIN_CHANNELS_DRAFT_UNCONFIRMED');
 } finally {
   await finalizePublishTab({
     task,

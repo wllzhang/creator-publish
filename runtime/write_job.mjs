@@ -10,6 +10,9 @@ import { parseArgs, need } from './lib/cli_args.mjs';
 import { tmpJoin } from './lib/ego_util.mjs';
 import { parseScheduleTime } from './lib/ego_dom.mjs';
 
+import { assertSupportedMode } from './lib/social_modes.mjs';
+import { randomUUID } from 'node:crypto';
+
 const PLATFORMS = new Set([
   'douyin', 'bilibili', 'weixin_channels', 'xiaohongshu', 'wechat_mp',
   'fanqie_short', 'ximalaya_audio', 'kdp_ebook', 'x', 'youtube',
@@ -19,7 +22,6 @@ const DEFAULT_MODE = {
   x: 'ready', youtube: 'ready',
   fanqie_short: 'submit', ximalaya_audio: 'submit', kdp_ebook: 'submit',
 };
-const VALID_SOCIAL_MODES = new Set(['ready', 'draft', 'submit']);
 
 function absOrNull(p) {
   if (!p) return null;
@@ -63,12 +65,10 @@ const topics = splitList(args.topics || args.tags);
 const images = splitList(args.images).map((p) => absOrNull(p));
 const keywords = splitList(args.keywords);
 const mode = String(args.mode || DEFAULT_MODE[platform]).trim().toLowerCase();
-if (!VALID_SOCIAL_MODES.has(mode)) {
-  console.error(`invalid --mode "${mode}" (want: ready | draft | submit)`);
-  process.exit(2);
-}
-if ((platform === 'x' || platform === 'youtube') && (args.submit || mode === 'submit')) {
-  console.error(`Draft/ready-only safety gate blocks submit on '${platform}'`);
+try {
+  assertSupportedMode(platform, mode, args.submit);
+} catch (error) {
+  console.error(error.message);
   process.exit(2);
 }
 const out = path.resolve(args.out || tmpJoin('creator-publish-job.json'));
@@ -119,6 +119,8 @@ const keepOpen =
     : parseBoolFlag(args['keep-open'], false);
 
 const job = {
+  runId: randomUUID(),
+  replaceStash: parseBoolFlag(args['replace-stash'], false),
   platform,
   mode,
   profileId,

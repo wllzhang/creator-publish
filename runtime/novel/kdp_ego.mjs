@@ -1,3 +1,4 @@
+import { readKindleShelf, kindlePageId, explicitSubmission } from '../lib/kdp_identity.mjs';
 // tools/kdp_ego.mjs
 // 使用 Ego Lite 自动化完成 Amazon KDP 电子书全流程填单与发布。
 // 遵循 novel-publish 统一规范。
@@ -8,6 +9,12 @@ const osMod = await import("node:os");
 const CONFIG_PATH = process.env.CREATOR_PUBLISH_RUN || pathMod.join(osMod.tmpdir(), "creator-publish-kdp-run.json");
 const cfg = JSON.parse(await fs.readFile(CONFIG_PATH, "utf8"));
 const RESULT_PATH = cfg.result_file || process.env.CREATOR_PUBLISH_RESULT || pathMod.join(osMod.tmpdir(), "creator-publish-kdp-result.json");
+
+async function writeResult(fields) {
+  await fs.writeFile(RESULT_PATH, JSON.stringify({
+    ...fields, platform: 'kdp_ebook', profileId: cfg.profileId, mode: cfg.mode, runId: cfg.runId,
+  }, null, 2), 'utf8');
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const safeGoto = async (url, timeout = 25000) => {
@@ -47,52 +54,17 @@ async function executePublish() {
   await safeGoto("https://kdp.amazon.com/en_US/bookshelf");
 
   // 检查是否已有该书的草稿或在线状态
-  const bookStatus = await page.evaluate((title) => {
-    const rows = Array.from(document.querySelectorAll('tr[id^="title-"], .mt-row, tr'));
-    for (const r of rows) {
-      if (r.innerText.toLowerCase().includes(title.toLowerCase())) {
-        const text = r.innerText;
-        const isLive = text.includes("Live");
-        const isInReview = text.includes("In review");
-        const isDraft = text.includes("Draft");
-        const link = Array.from(r.querySelectorAll('a')).find(a => a.href && a.href.includes('/title-setup/kindle/'));
-        let draftId = null;
-        if (link) {
-          const m = link.href.match(/\/kindle\/([A-Z0-9]+)\//i);
-          if (m) draftId = m[1];
-        }
-        return { matched: true, isLive, isInReview, isDraft, draftId, text: text.slice(0, 150) };
-      }
-    }
-    return { matched: false };
-  }, cfg.title);
-
-  console.log("[*] 书架匹配情况:", JSON.stringify(bookStatus));
-
-  const resPath = RESULT_PATH;
-
-  if (bookStatus.isLive) {
-    console.log(`[*] 该作品已在亚马逊 Kindle 商店正式上架 (Live)! 无需重复提审。`);
-    await fs.writeFile(resPath, JSON.stringify({
-      status: "live",
-      submitted: true,
-      title: cfg.title,
-      time: new Date().toISOString()
-    }, null, 2), "utf8");
+  const matches = await page.evaluate(readKindleShelf, { title: cfg.title, draftId: cfg.draftId });
+  if (!cfg.draftId && matches.length && (matches.length !== 1 || !matches[0].id || matches[0].state !== 'draft'))
+    throw new Error('KDP_EXISTING_TITLE_REQUIRES_DRAFT_ID');
+  if (cfg.draftId && (matches.length !== 1 || matches[0].id !== cfg.draftId || !matches[0].state))
+    throw new Error('KDP_BOOK_ID_OR_STATE_UNCONFIRMED');
+  const initialState = matches[0]?.state;
+  let draftId = cfg.draftId || matches[0]?.id;
+  if (draftId && initialState !== 'draft') {
+    await writeResult({ draftId, status: initialState.replace(' ', '_'), submitted: true, title: cfg.title });
     return;
   }
-  if (bookStatus.isInReview) {
-    console.log(`[*] 该作品已处于审核中 (In review)! 无需重复提审。`);
-    await fs.writeFile(resPath, JSON.stringify({
-      status: "in_review",
-      submitted: true,
-      title: cfg.title,
-      time: new Date().toISOString()
-    }, null, 2), "utf8");
-    return;
-  }
-
-  let draftId = bookStatus.draftId;
   if (draftId) {
     console.log("[*] 发现已有书籍草稿，直接进入详情编辑页, Draft ID:", draftId);
     await safeGoto(`https://kdp.amazon.com/en_US/title-setup/kindle/${draftId}/details`);
@@ -121,6 +93,9 @@ async function executePublish() {
     await sleep(1500);
   }
 
+  const detailsId = kindlePageId(await page.url(), 'details');
+  if (draftId && detailsId !== draftId) throw new Error('KDP_DETAILS_ID_MISMATCH');
+  draftId ||= detailsId;
   // 1. Title, Subtitle, Author
   const filled = await page.evaluate(({ title, subtitle, first, last }) => {
     const t = document.getElementById("data-title");
@@ -397,6 +372,9 @@ async function executePublish() {
     }
   }
 
+  const contentId = kindlePageId(await page.url(), 'content');
+  if (!contentId || (draftId && draftId !== contentId)) throw new Error('KDP_CONTENT_ID_MISMATCH');
+  draftId = contentId;
   // --- 第 2 步：填写 Page 2 (Content) ---
   console.log("[4/6] 填写第 2 页：Kindle eBook Content (上传正文与封面)...");
 
@@ -617,6 +595,7 @@ async function executePublish() {
     }
   }
 
+  if (kindlePageId(await page.url(), 'pricing') !== draftId) throw new Error('KDP_PRICING_ID_MISMATCH');
   // --- 第 3 步：填写 Page 3 (Pricing) ---
   console.log("[6/6] 填写第 3 页：Pricing & KDP Select...");
 
@@ -724,20 +703,16 @@ async function executePublish() {
   let submitSuccess = false;
   if (cfg.submit) {
     console.log("[*] 正式提交发布 (Publish Your Kindle eBook)...");
-    await page.evaluate(() => {
-      const spans = Array.from(document.querySelectorAll('[data-jele]'));
-      const pubSpan = spans.find(s => s.innerText && s.innerText.includes("Publish Your Kindle eBook"));
-      if (pubSpan) {
-        pubSpan.scrollIntoView({ block: 'center' });
-        pubSpan.click();
-      } else {
-        const pubBtn = document.getElementById("save-and-publish-announce");
-        if (pubBtn) {
-          pubBtn.scrollIntoView({ block: 'center' });
-          pubBtn.click();
-        }
-      }
-    });
+    if (kindlePageId(await page.url(), 'pricing') !== draftId) throw new Error('KDP_PRICING_ID_MISMATCH');
+    const clicked = await page.evaluate(id => {
+      if (!location.pathname.endsWith('/kindle/' + id + '/pricing')) return false;
+      const btn = document.getElementById('save-and-publish-announce');
+      if (!btn || !btn.offsetWidth || btn.closest('[disabled], [aria-disabled="true"]')) return false;
+      if (Array.from(document.querySelectorAll('.a-popover-modal, [role="dialog"]')).some(el => el.offsetWidth)) return false;
+      btn.click();
+      return true;
+    }, draftId);
+    if (!clicked) throw new Error('KDP_PUBLISH_CLICK_UNCONFIRMED');
 
     for (let i = 0; i < 15; i++) {
       await sleep(2500);
@@ -748,13 +723,8 @@ async function executePublish() {
         const visibleErrors = Array.from(document.querySelectorAll('.a-alert-error, .a-form-error'))
           .filter(e => e.offsetParent !== null && e.innerText?.trim())
           .map(e => e.innerText.trim());
-        const body = document.body?.innerText || "";
-        const ok = location.href.includes('/bookshelf') ||
-                   body.includes('Your Kindle eBook has been submitted') ||
-                   body.includes('Congratulations') ||
-                   (modalText && (modalText.includes('submitted') || modalText.includes('Start advertising') || modalText.includes('Done')));
         const limitError = visibleErrors.find(e => e.includes('Title submission limit reached') || e.includes('limit reached'));
-        return { url: location.href, modalText, visibleErrors, ok, limitError };
+        return { url: location.href, modalText, visibleErrors, limitError };
       });
 
       if (st.limitError) {
@@ -762,14 +732,13 @@ async function executePublish() {
         throw new Error('KDP_WEEKLY_TITLE_LIMIT: ' + st.limitError);
       }
 
-      if (st.ok) {
-        console.log("   [OK] 提审提交成功! 反馈:", st.modalText || st.url);
-        submitSuccess = true;
-        break;
-      }
-      if (st.visibleErrors.length > 0 && (!st.modalText || !st.modalText.includes('Saving'))) {
+      if (st.visibleErrors.length > 0) {
         console.error("   [!] 提审报错:", JSON.stringify(st.visibleErrors));
         throw new Error('KDP_PUBLISH_ERROR: ' + st.visibleErrors.join('; '));
+      }
+      if (kindlePageId(st.url, 'pricing') === draftId && explicitSubmission(st.modalText)) {
+        submitSuccess = true;
+        break;
       }
     }
 
@@ -791,22 +760,18 @@ async function executePublish() {
   // 最终确认书架状态
   await safeGoto("https://kdp.amazon.com/en_US/bookshelf");
   await sleep(3000);
-  const finalShelf = await page.evaluate((title) => {
-    const rows = Array.from(document.querySelectorAll('tr[id^="title-"], .mt-row'));
-    const matched = rows.find(r => r.innerText.toLowerCase().includes(title.toLowerCase()));
-    return matched ? matched.innerText.replace(/\s+/g, ' ').trim().slice(0, 300) : "Not found";
-  }, cfg.title);
-
-  console.log(">>> [书架最终确认] <<<", finalShelf);
-
-  const shelfConfirmed = /\b(in review|publishing|live)\b/i.test(finalShelf);
+  const finalRows = await page.evaluate(readKindleShelf, { draftId });
+  const finalShelf = finalRows.length === 1 && finalRows[0].id === draftId ? finalRows[0].state : null;
+  const shelfConfirmed = ['in review', 'publishing', 'live'].includes(finalShelf) &&
+    (!matches.length || initialState === 'draft');
   if (cfg.submit) {
     const confirmed = Boolean(submitSuccess || shelfConfirmed);
     if (!confirmed) {
       console.error("   [!] KDP 提交结果未确认（未见成功弹窗且书架未进入 In review / Publishing / Live）:", finalShelf);
       exitCode = 1;
     }
-    await fs.writeFile(resPath, JSON.stringify({
+    await writeResult({
+      draftId,
       status: confirmed ? "submitted" : "submit_unconfirmed",
       submitted: confirmed,
       submitSuccess: confirmed,
@@ -814,9 +779,10 @@ async function executePublish() {
       ai_generated: isAiGen ? "yes" : "no",
       shelf: finalShelf,
       time: new Date().toISOString()
-    }, null, 2), "utf8");
+    });
   } else {
-    await fs.writeFile(resPath, JSON.stringify({
+    await writeResult({
+      draftId,
       status: "draft",
       submitted: false,
       submitSuccess: false,
@@ -824,7 +790,7 @@ async function executePublish() {
       ai_generated: isAiGen ? "yes" : "no",
       shelf: finalShelf,
       time: new Date().toISOString()
-    }, null, 2), "utf8");
+    });
   }
 }
 
@@ -834,14 +800,14 @@ try {
   console.error("[-] 执行异常:", err);
   exitCode = 1;
   try {
-    await fs.writeFile(RESULT_PATH, JSON.stringify({
+    await writeResult({
       status: "failed",
       submitted: false,
       submitSuccess: false,
       title: cfg.title,
       error: String(err && err.message || err),
       time: new Date().toISOString()
-    }, null, 2), "utf8");
+    });
   } catch { /* ignore */ }
 } finally {
   await task.finish({ keep: [] });

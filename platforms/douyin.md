@@ -5,13 +5,14 @@ id: douyin
 capabilities: [video_mp4]
 via: ego
 default_mode: ready
-allowed_modes: [ready, draft, submit]
+allowed_modes: [ready, draft]
 ```
 
 ## inputs（video_mp4）
 
 | field | required | notes |
 |---|---|---|
+| replace-stash | no | Explicitly allow discarding an existing suspended draft on the first upload attempt. Retries preserve the stash. |
 | profileId | yes | ego profile |
 | video | yes | absolute path to mp4 |
 | title | yes | title（上限 30 字，超出自动截断保护） |

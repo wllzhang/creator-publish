@@ -7,6 +7,9 @@ import { parseArgs, need } from '../lib/cli_args.mjs';
 import { findEgoExe, runEgoMjs, tmpJoin } from '../lib/ego_util.mjs';
 import { enforceSubmitResultExitCode, resolvePublishMode } from '../lib/submit_verify.mjs';
 
+import { randomUUID } from 'node:crypto';
+import { readOwnedReceipt, exportJson } from '../lib/run_files.mjs';
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MJS = path.join(HERE, 'kdp_ego.mjs');
 
@@ -65,6 +68,9 @@ const resultPath = args['result-file']
   : tmpJoin('creator-publish-kdp-result.json');
 
 const cfg = {
+  platform: 'kdp_ebook',
+  runId: randomUUID(),
+  draftId: args['draft-id'] || null,
   space_name: `kdp-pub-${process.pid}-${Date.now()}`,
   profileId,
   profile_id: profileId,
@@ -88,29 +94,34 @@ if (!findEgoExe()) {
   console.error('ego-browser not found');
   process.exit(3);
 }
-const runPath = tmpJoin(`creator-publish-kdp-run-${process.pid}-${Date.now()}.json`);
-fs.mkdirSync(path.dirname(resultPath), { recursive: true });
-fs.writeFileSync(runPath, JSON.stringify(cfg, null, 2), 'utf8');
-try { fs.unlinkSync(resultPath); } catch { /* ok */ }
-process.env.CREATOR_PUBLISH_RUN = runPath;
-process.env.CREATOR_PUBLISH_RESULT = resultPath;
-let code = 1;
+const directory = fs.mkdtempSync(tmpJoin('creator-publish-kdp-'));
+const runPath = path.join(directory, 'job.json');
+cfg.result_file = path.join(directory, 'result.json');
 try {
-  code = runEgoMjs(MJS, {
+  fs.writeFileSync(runPath, JSON.stringify(cfg), 'utf8');
+  const code = runEgoMjs(MJS, {
     timeoutMs: 1_200_000,
-    env: { CREATOR_PUBLISH_RUN: runPath, CREATOR_PUBLISH_RESULT: resultPath },
+    env: { CREATOR_PUBLISH_RUN: runPath, CREATOR_PUBLISH_RESULT: cfg.result_file },
   });
+  process.exitCode = code;
+  if (!code || fs.existsSync(cfg.result_file)) {
+    const report = readOwnedReceipt(cfg.result_file, cfg);
+    if (report.submitted && (!report.draftId || (cfg.draftId && cfg.draftId !== report.draftId))) {
+      throw new Error('KDP_RECEIPT_DRAFT_ID_MISMATCH');
+    }
+    exportJson(resultPath, report);
+    const checked = enforceSubmitResultExitCode({
+      exitCode: code,
+      resultPath: cfg.result_file,
+      submitRequested: cfg.submit,
+      acceptedSubmitStatuses: ['submitted', 'live', 'in_review', 'publishing'],
+    });
+    process.exitCode = checked.exitCode;
+    console.log(JSON.stringify(report));
+  }
+} catch (error) {
+  console.error(error.message);
+  process.exitCode ||= 1;
 } finally {
-  try { fs.unlinkSync(runPath); } catch { /* ok */ }
+  fs.rmSync(directory, { recursive: true, force: true });
 }
-if (fs.existsSync(resultPath)) console.log(fs.readFileSync(resultPath, 'utf8'));
-const checked = enforceSubmitResultExitCode({
-  exitCode: code,
-  resultPath,
-  submitRequested: cfg.submit,
-  acceptedSubmitStatuses: ['submitted', 'live', 'in_review'],
-});
-if (checked.forcedFailure) {
-  console.error(`[kdp_ebook] submit verification guard rejected exit 0 (${checked.reason})`);
-}
-process.exit(checked.exitCode);

@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { uniqueNewDraft } from '../runtime/lib/draft_list.mjs';
+import { guardDouyinStash } from '../runtime/lib/douyin_stash.mjs';
+import { explicitSubmission, kindlePageId, readKindleShelf } from '../runtime/lib/kdp_identity.mjs';
+
+const run = promisify(execFile);
+
+test('social CLI isolates concurrent jobs and rejects stale or malformed receipts on retry', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-test-'));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const fake = path.join(dir, 'ego-browser');
+  fs.writeFileSync(fake, '#!' + process.execPath + '\n' + `
+const fs = require('node:fs');
+const p = process.env.CREATOR_PUBLISH_JOB;
+const {runId, platform, profileId, mode, resultFile} = JSON.parse(fs.readFileSync(p));
+const report = {runId, platform, profileId, mode, status:'draft_saved', jobPath:p};
+const fault = process.env.FAULT;
+if (fault === 'missing') process.exit(0);
+if (fault) report[fault] = 'wrong';
+fs.writeFileSync(resultFile, fault === 'broken' ? '{' : JSON.stringify(report));
+`, { mode: 0o700 });
+  const invoke = (profile, fault = '', mode = 'draft') => run(process.execPath, [
+    'runtime/run.mjs', '--platform=douyin', '--profile-id', profile, '--mode', mode,
+    '--out=' + path.join(dir, 'shared-job.json'), '--result-file', path.join(dir, profile),
+  ], { env: { ...process.env, HOME: dir, TEMP: dir, PATH: dir + path.delimiter + process.env.PATH, FAULT: fault } });
+  await Promise.all([invoke('one'), invoke('two')]);
+  const reports = ['one', 'two'].map(profile => JSON.parse(fs.readFileSync(path.join(dir, profile))));
+  assert.deepEqual(reports.map(r => r.profileId), ['one', 'two']);
+  assert.notEqual(reports[0].runId, reports[1].runId);
+  assert.notEqual(reports[0].jobPath, reports[1].jobPath);
+  for (const {jobPath} of reports) assert.equal(fs.existsSync(path.dirname(jobPath)), false);
+  for (const fault of ['missing', 'broken', 'runId', 'profileId', 'mode', 'platform']) {
+    await assert.rejects(invoke('one', fault));
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'one'))), reports[0]);
+  }
+  await assert.rejects(invoke('one', '', 'submit'), { code: 2 });
+  await assert.rejects(invoke('one', '', 'invalid'), { code: 2 });
+});
+
+test('only a unique matching addition or explicit save ID identifies the draft', () => {
+  const old = { text: 'same', id: 'old' };
+  const fresh = { text: 'same', id: 'new' };
+  const other = { text: 'other', id: null };
+  assert.equal(uniqueNewDraft([old], [old, fresh], ['same']), fresh);
+  assert.equal(uniqueNewDraft([old], [old, fresh, other], ['same']), null);
+  assert.equal(uniqueNewDraft([old], [old, fresh, other], ['same'], 'new'), fresh);
+  assert.equal(uniqueNewDraft([other], [other, other], ['other']), null);
+  assert.equal(uniqueNewDraft(null, [other], ['other']), null);
+  assert.equal(uniqueNewDraft([], [other], ['same']), null);
+});
+
+test('stash protection stops initial upload and retries, including ambiguous replacement confirmation', async () => {
+  const page = { evaluate: async () => true };
+  const noClicks = { clickWithScroll: () => assert.fail('unexpected click') };
+  await assert.rejects(guardDouyinStash(page, noClicks, false), /EXISTING_STASH/);
+  await guardDouyinStash({evaluate: async () => false}, noClicks, false);
+  await assert.rejects(guardDouyinStash(page, noClicks, false), /EXISTING_STASH/);
+  let clicks = 0;
+  await assert.rejects(guardDouyinStash(page, {
+    clickWithScroll: async () => ({ok: ++clicks === 1}), pause: async () => {},
+  }, true), /CONFIRM_UNAVAILABLE/);
+});
+
+test('KDP evidence is manuscript-specific even for duplicate titles', t => {
+  const row = (id, state) => ({innerText: 'Same Title\n' + state, querySelector: () => null, querySelectorAll: () => [{pathname: '/title-setup/kindle/' + id + '/content'}]});
+  globalThis.document = {querySelectorAll: () => [row('A', 'Live'), row('B', 'Draft')]};
+  t.after(() => delete globalThis.document);
+  assert.equal(readKindleShelf({title:'Same Title'}).length, 2);
+  assert.deepEqual(readKindleShelf({draftId:'B'}), [{id:'B', state:'draft'}]);
+  assert.deepEqual(readKindleShelf({draftId:'missing'}), []);
+  for (const text of ['Done', 'Congratulations', 'not submitted', 'Start advertising']) assert.equal(explicitSubmission(text), false);
+  assert.equal(explicitSubmission('Your Kindle eBook has been submitted for review.'), true);
+  assert.equal(kindlePageId('https://kdp.amazon.com/en_US/bookshelf', 'pricing'), null);
+  assert.equal(kindlePageId('https://kdp.amazon.com/en_US/title-setup/kindle/B/pricing', 'pricing'), 'B');
+});
+
+test('reopened editor must contain the expected content', async t => {
+  const { channelsContentMatches, xContentMatches } = await import('../runtime/lib/draft_list.mjs');
+  const roots = [{root: {querySelector: selector => selector.startsWith('input') ? {value:'same'} : {innerText:'different body'}}}];
+  assert.equal(channelsContentMatches(roots, {title:'same', body:'original body', post:'original body'}), false);
+  assert.equal(channelsContentMatches(roots, {title:'same', body:'different body', post:'different body'}), true);
+  const dialog = {querySelector: selector => selector.includes('Textarea') ? {innerText:'first line of post\nwrong ending'} : null};
+  globalThis.document = {querySelector: () => dialog};
+  t.after(() => delete globalThis.document);
+  assert.equal(xContentMatches({text:'first line of post correct ending', video:false, imageCount:0}), false);
+  assert.equal(xContentMatches({text:'first line of post wrong ending', video:false, imageCount:0}), true);
+  assert.equal(xContentMatches({text:'first line of post wrong ending', video:false, imageCount:1}), false);
+});
