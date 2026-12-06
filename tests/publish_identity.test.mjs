@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { uniqueNewDraft } from '../runtime/lib/draft_list.mjs';
 import { guardDouyinStash } from '../runtime/lib/douyin_stash.mjs';
@@ -12,10 +13,13 @@ import { explicitSubmission, kindlePageId, readKindleShelf } from '../runtime/li
 const run = promisify(execFile);
 
 test('social CLI isolates concurrent jobs and rejects stale or malformed receipts on retry', async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publish-test-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'publish test '));
   t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
-  const fake = path.join(dir, 'ego-browser');
-  fs.writeFileSync(fake, '#!' + process.execPath + '\n' + `
+  const install = path.join(dir, '.local/share/ego/active_version_dir');
+  fs.mkdirSync(install, { recursive: true });
+  fs.writeFileSync(path.join(install, 'ego-browser.exe'), 'offline test marker');
+  const preload = fileURLToPath(new URL('./fixtures/offline_ego.cjs', import.meta.url));
+  fs.writeFileSync(path.join(dir, 'fake ego.cjs'), `
 const fs = require('node:fs');
 const p = process.env.CREATOR_PUBLISH_JOB;
 const {runId, platform, profileId, mode, resultFile} = JSON.parse(fs.readFileSync(p));
@@ -24,11 +28,11 @@ const fault = process.env.FAULT;
 if (fault === 'missing') process.exit(0);
 if (fault) report[fault] = 'wrong';
 fs.writeFileSync(resultFile, fault === 'broken' ? '{' : JSON.stringify(report));
-`, { mode: 0o700 });
+`);
   const invoke = (profile, fault = '', mode = 'draft') => run(process.execPath, [
-    'runtime/run.mjs', '--platform=douyin', '--profile-id', profile, '--mode', mode,
+    '--require', preload, 'runtime/run.mjs', '--platform=douyin', '--profile-id', profile, '--mode', mode,
     '--out=' + path.join(dir, 'shared-job.json'), '--result-file', path.join(dir, profile),
-  ], { env: { ...process.env, HOME: dir, TEMP: dir, PATH: dir + path.delimiter + process.env.PATH, FAULT: fault } });
+  ], { env: { ...process.env, HOME: dir, USERPROFILE: dir, TEMP: dir, FAULT: fault } });
   await Promise.all([invoke('one'), invoke('two')]);
   const reports = ['one', 'two'].map(profile => JSON.parse(fs.readFileSync(path.join(dir, profile))));
   assert.deepEqual(reports.map(r => r.profileId), ['one', 'two']);
