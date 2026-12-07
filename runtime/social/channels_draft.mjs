@@ -159,33 +159,69 @@ async function waitUploadDone(
     maxTotalTimeoutMs: Math.max(timeoutMs, 1_800_000),
   });
   let ticks = 0;
+  let settledTicks = 0;
   let lastReady = false;
   while (true) {
     const st = await evalAllRoots(page, (roots) => {
       for (const { name, root } of roots) {
+        if (name === 'document') continue;
         const text = (root.body?.innerText || root.textContent || '').replace(/\s+/g, ' ');
         const videos = root.querySelectorAll('video').length;
         const hasEditor = !!root.querySelector('.input-editor, [contenteditable="true"]');
+        const hasCancelUpload = /取消上传/.test(text);
+        const hasUploadMask =
+          Boolean(root.querySelector('.vertical-mask-layer, .horizon-mask-layer, .horizontal-mask-layer')) ||
+          /文件上传中|请等待完成后再编辑/.test(text);
         const nearPct =
           text.match(/(?:上传中|正在上传|处理中|转码中|生成中|裁剪中|校验中|上传进度)[^%]{0,25}?(\d{1,3}(?:\.\d+)?)\s*%/) ||
-          text.match(/(\d{1,3}(?:\.\d+)?)\s*%[^%]{0,20}?(?:上传中|正在上传|处理中|转码中|校验中)/);
+          text.match(/(\d{1,3}(?:\.\d+)?)\s*%[^%]{0,20}?(?:上传中|正在上传|处理中|转码中|校验中|取消上传)/);
         const progBar = root.querySelector('[role="progressbar"], [class*="progress-bar"], [class*="upload-progress"]');
         const barVal = progBar ? (progBar.getAttribute('aria-valuenow') || progBar.style?.width || '').trim() : '';
-        const uploading = /上传中|正在上传|处理中|转码中|生成中|裁剪中|校验中/.test(text) || Boolean(nearPct);
-        const ready = (videos > 0 || /删除视频|更换视频|编辑封面|删除/.test(text)) && hasEditor;
+        const uploading =
+          hasCancelUpload ||
+          hasUploadMask ||
+          /上传中|正在上传|处理中|转码中|生成中|裁剪中|校验中/.test(text) ||
+          Boolean(nearPct);
+        const ready =
+          !hasCancelUpload &&
+          !hasUploadMask &&
+          (videos > 0 || /删除视频|更换视频|编辑封面|删除/.test(text)) &&
+          hasEditor;
         const progressKey = [nearPct ? `${nearPct[1]}%` : '', barVal].filter(Boolean).join('|') || null;
         if (ready || uploading) {
-          return { root: name, videos, uploading, ready, progressKey, snippet: text.slice(0, 120) };
+          return {
+            root: name,
+            videos,
+            uploading,
+            ready,
+            hasCancelUpload,
+            hasUploadMask,
+            progressKey,
+            snippet: text.slice(0, 120),
+          };
         }
       }
-      return { videos: 0, uploading: false, ready: false, progressKey: null, snippet: '' };
-    });
+      return { videos: 0, uploading: false, ready: false, hasCancelUpload: false, hasUploadMask: false, progressKey: null, snippet: '' };
+    }).catch(() => ({
+      videos: 0,
+      uploading: false,
+      ready: false,
+      hasCancelUpload: false,
+      hasUploadMask: false,
+      progressKey: null,
+      snippet: '',
+    }));
     const wd = watchdog.update({ uploading: st.uploading, progressKey: st.progressKey });
     if (ticks % 5 === 0 || st.ready !== lastReady || wd.renewed) {
       console.log('upload wait', Math.round(wd.elapsedMs / 1000) + 's', st, wd.renewed ? '(deadline renewed)' : '');
     }
     lastReady = !!st.ready;
-    if (st.ready && !st.uploading && ticks >= 4) return st;
+    if (st.ready && !st.uploading) {
+      settledTicks++;
+      if (ticks >= 3 && settledTicks >= 2) return st;
+    } else {
+      settledTicks = 0;
+    }
     if (wd.expired) {
       throw new Error(
         wd.stalled
@@ -464,6 +500,88 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
   } catch (e) {
     console.warn('[wxch] 补填定时发表异常:', String(e?.message || e).slice(0, 120));
   }
+}
+
+async function clearChannelsLocation() {
+  try {
+    const locCheck = await evalAllRoots(page, (roots) => {
+      for (const { name, root, offsetX, offsetY } of roots) {
+        if (name === 'document') continue;
+        const posDisplay = root.querySelector('.post-position-wrap .position-display');
+        const locNameEl = root.querySelector('.post-position-wrap .location-name');
+        const currentLoc = locNameEl ? (locNameEl.innerText || '').trim() : '';
+        if (posDisplay && currentLoc && currentLoc !== '不显示位置') {
+          const r = posDisplay.getBoundingClientRect();
+          return { ok: true, currentLoc, x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+        }
+      }
+      return { ok: false };
+    });
+    if (locCheck?.ok) {
+      await human.clickWithScroll(
+        () =>
+          evalAllRoots(page, (roots) => {
+            for (const { name, root, offsetX, offsetY } of roots) {
+              if (name === 'document') continue;
+              const posDisplay = root.querySelector('.post-position-wrap .position-display');
+              if (!posDisplay) continue;
+              const r = posDisplay.getBoundingClientRect();
+              if (r.width > 0) return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+            }
+            return null;
+          }),
+        { kind: 'button', step: 'wxch_open_location' },
+      );
+      await human.pause(550, 950);
+      await human.clickWithScroll(
+        () =>
+          evalAllRoots(page, (roots) => {
+            for (const { name, root, offsetX, offsetY } of roots) {
+              if (name === 'document') continue;
+              const target = Array.from(root.querySelectorAll('.option-item')).find((el) =>
+                /不显示位置/.test((el.innerText || '').trim()),
+              );
+              if (target) {
+                const r = target.getBoundingClientRect();
+                if (r.width > 0) return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+              }
+            }
+            return null;
+          }),
+        { kind: 'button', step: 'wxch_clear_location' },
+      );
+      console.log(`[wxch] 已清除默认位置 (${locCheck.currentLoc} -> 不显示位置)`);
+      await human.pause(450, 750);
+    }
+  } catch (e) {
+    console.warn('[wxch] 位置设置 note:', String(e?.message || e).slice(0, 100));
+  }
+}
+
+async function ensureChannelsAiDeclared({ phase = 'initial', recordOnFailure = true } = {}) {
+  let lastRes = { ok: false, reason: 'not_attempted', text: '' };
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      lastRes = await declareChannelsAiGenerated(page, { human });
+      if (lastRes?.ok) return lastRes;
+    } catch (e) {
+      lastRes = { ok: false, reason: String(e?.message || e).slice(0, 120), text: '' };
+      console.warn(`[wxch] 视频标注(${phase} attempt=${attempt}/2) note:`, lastRes.reason);
+    }
+    if (attempt < 2) {
+      await human.pause(700, 1100, '重试微信视频号AI标注');
+    }
+  }
+  if (recordOnFailure) {
+    telemetry.recordFallback({
+      code: 'AI_DECLARE_FAILED',
+      severity: 'high',
+      step: `wxch_ai_declare_${phase}`,
+      message: `微信视频号「视频标注 → 含AI生成内容」设置未确认（phase=${phase}, reason=${lastRes?.reason || 'unconfirmed'}, text="${lastRes?.text || ''}"）`,
+      recommendation: '请在保留打开的微信视频号编辑页中手动检查并选择「视频标注 → 含AI生成内容」后再发表',
+    });
+  }
+  return lastRes;
 }
 
 async function uploadChannelsCovers() {
@@ -801,67 +919,14 @@ try {
   await human.pause(1000, 1800, '正文话题后');
 
   // 4) Clear auto-detected location -> 「不显示位置」
-  try {
-    const locCheck = await evalAllRoots(page, (roots) => {
-      for (const { root, offsetX, offsetY } of roots) {
-        const posDisplay = root.querySelector('.post-position-wrap .position-display');
-        const locNameEl = root.querySelector('.post-position-wrap .location-name');
-        const currentLoc = locNameEl ? (locNameEl.innerText || '').trim() : '';
-        if (posDisplay && currentLoc && currentLoc !== '不显示位置') {
-          const r = posDisplay.getBoundingClientRect();
-          return { ok: true, currentLoc, x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-        }
-      }
-      return { ok: false };
-    });
-    if (locCheck?.ok) {
-      await human.clickWithScroll(
-        () =>
-          evalAllRoots(page, (roots) => {
-            for (const { root, offsetX, offsetY } of roots) {
-              const posDisplay = root.querySelector('.post-position-wrap .position-display');
-              if (!posDisplay) continue;
-              const r = posDisplay.getBoundingClientRect();
-              if (r.width > 0) return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-            }
-            return null;
-          }),
-        { kind: 'button', step: 'wxch_open_location' },
-      );
-      await human.pause(550, 950);
-      await human.clickWithScroll(
-        () =>
-          evalAllRoots(page, (roots) => {
-            for (const { root, offsetX, offsetY } of roots) {
-              const target = Array.from(root.querySelectorAll('.option-item')).find((el) =>
-                /不显示位置/.test((el.innerText || '').trim()),
-              );
-              if (target) {
-                const r = target.getBoundingClientRect();
-                if (r.width > 0) return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-              }
-            }
-            return null;
-          }),
-        { kind: 'button', step: 'wxch_clear_location' },
-      );
-      console.log(`[wxch] 已清除默认位置 (${locCheck.currentLoc} -> 不显示位置)`);
-      await human.pause(450, 750);
-    }
-  } catch (e) {
-    console.warn('[wxch] 位置设置 note:', String(e?.message || e).slice(0, 100));
-  }
+  await clearChannelsLocation();
 
   if (job.noOriginal !== true) {
     await declareChannelsOriginal();
   }
 
   if (job.aiGenerated === true) {
-    try {
-      await declareChannelsAiGenerated(page, { human });
-    } catch (e) {
-      console.warn('[wxch] 视频标注 note:', String(e?.message || e).slice(0, 120));
-    }
+    await ensureChannelsAiDeclared({ phase: 'initial', recordOnFailure: mode !== 'ready' });
   }
 
   if (schedule && mode !== 'ready') {
@@ -979,19 +1044,17 @@ try {
     const reopened = target && await reopenChannelsDraftForReady(before, needles, target, expectedBody, savedId);
     if (!reopened) {
       handoffForUser = true;
-      await page.goto(draftUrls.weixin_channels);
+      await page.goto(draftUrls.weixin_channels, { waitUntil: 'domcontentloaded' }).catch(() => {});
+      await inspectDraftList(page, 'weixin_channels', { navigate: false, maxAttempts: 16 }).catch(() => null);
     }
     if (reopened) {
-      // Ensure 「声明原创」 & 「视频标注」 (AI disclosure) are active on reopened draft!
+      // WeChat Channels resets 「位置」, 「声明原创」, and 「视频标注」 (AI disclosure) when reopening a draft!
+      await clearChannelsLocation();
       if (job.noOriginal !== true) {
         await declareChannelsOriginal();
       }
       if (job.aiGenerated === true) {
-        try {
-          await declareChannelsAiGenerated(page, { human });
-        } catch (e) {
-          console.warn('[wxch] 重开草稿补填视频标注 note:', String(e?.message || e).slice(0, 120));
-        }
+        await ensureChannelsAiDeclared({ phase: 'reopened', recordOnFailure: true });
       }
       if (schedule) {
         await applyChannelsScheduleOnReopenedPage(schedule);

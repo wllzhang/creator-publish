@@ -39,39 +39,88 @@ export async function readSavedDraftId(page) {
   });
 }
 
-async function readList(page, platform) {
-  if ((await page.url()).split(/[?#]/)[0] !== draftUrls[platform]) return null;
-  return evalAllRoots(page, (roots, platform) => {
-    const x = platform === 'x';
-    const rows = [];
-    let empty = false;
-    for (const { root, offsetX, offsetY } of roots) {
+/**
+ * Self-contained DOM callback for `evalAllRoots(page, readDraftListFromRoots, platform)`.
+ *
+ * IMPORTANT: Must remain 100% self-contained (zero outer closure references) because `evalAllRoots`
+ * serializes this function via `fn.toString()`.
+ */
+export function readDraftListFromRoots(roots, platform) {
+  const x = platform === 'x';
+  const rootRank = (name) => {
+    if (name === 'wujie-shadow') return 0;
+    if (name === 'wujie-iframe') return 1;
+    if (name === 'top-iframe') return 2;
+    if (name === 'document') return 3;
+    return 2;
+  };
+  const orderedRoots = Array.from(roots || [])
+    .map((entry, index) => ({ entry, index, r: x ? index : rootRank(entry?.name) }))
+    .sort((a, b) => a.r - b.r || a.index - b.index)
+    .map((item) => item.entry);
+
+  const rows = [];
+  let empty = false;
+  for (const { root, offsetX = 0, offsetY = 0 } of orderedRoots) {
+    if (!root || typeof root.querySelector !== 'function') continue;
+    try {
       const scope = x ? root.querySelector('[role="dialog"]') : root.querySelector('.draft-list-wrapper');
       if (!scope) continue;
-      empty ||= Boolean(scope.querySelector('[data-testid="emptyState"], .empty-tip, .empty-state')) ||
-        /暂无草稿/.test(scope.innerText || '');
+
       const selector = x ? '[data-testid="unsentTweet"], [role="listitem"]' : '.post-draft-item';
-      const box = el => {
-        const r = el?.getBoundingClientRect();
-        return r?.width && r.height ? { x: r.x + offsetX, y: r.y + offsetY, width: r.width, height: r.height } : null;
+      const box = (el) => {
+        const r = el?.getBoundingClientRect?.();
+        return r?.width && r.height
+          ? { x: (r.x ?? r.left ?? 0) + offsetX, y: (r.y ?? r.top ?? 0) + offsetY, width: r.width, height: r.height }
+          : null;
       };
       for (const el of scope.querySelectorAll(selector)) {
         const row = box(el);
-        if (!row || el.parentElement?.closest(selector)) continue;
-        const edit = x ? el : Array.from(el.querySelectorAll('.opr-item')).find(e => /icon-edit/.test(e.innerHTML) && !/delete/i.test(e.innerHTML));
-        rows.push({ id: el.dataset.draftId || null, text: el.innerText.replace(/\s+/g, ' ').trim(), row, edit: box(edit) });
+        if (!row || el.parentElement?.closest?.(selector)) continue;
+        const edit = x
+          ? el
+          : Array.from(el.querySelectorAll('.opr-item')).find(
+              (e) => /icon-edit/.test(e.innerHTML || '') && !/delete/i.test(e.innerHTML || ''),
+            );
+        rows.push({
+          id: el.dataset?.draftId || null,
+          text: String(el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim(),
+          row,
+          edit: box(edit),
+        });
       }
+
+      const scopeText = String(scope.innerText || scope.textContent || '');
+      const rootText = String(root.body?.innerText || root.textContent || '');
+      empty ||=
+        Boolean(scope.querySelector('[data-testid="emptyState"], .empty-tip, .empty-state, .empty')) ||
+        /暂无草稿/.test(scopeText) ||
+        (!x && /草稿箱\s*\(\s*0\s*\)/.test(rootText));
+
+      // Wujie mounts the same WeChat Channels micro-app DOM in both `wujie-shadow` and `top-iframe`;
+      // stop after the first authoritative root holding `.draft-list-wrapper` to avoid duplicating every row!
+      if (!x && (rows.length > 0 || empty)) {
+        break;
+      }
+    } catch {
+      /* tolerate transient Wujie micro-frontend boot/teardown errors on individual roots */
     }
-    return rows.length || empty ? rows : null;
-  }, platform);
+  }
+  return rows.length || empty ? rows : null;
 }
 
-export async function inspectDraftList(page, platform, { navigate = true } = {}) {
+async function readList(page, platform) {
+  if ((await page.url()).split(/[?#]/)[0] !== draftUrls[platform]) return null;
+  return evalAllRoots(page, readDraftListFromRoots, platform).catch(() => null);
+}
+
+export async function inspectDraftList(page, platform, { navigate = true, maxAttempts = 30, pollMs = 500 } = {}) {
   if (navigate) await page.goto(draftUrls[platform], { waitUntil: 'domcontentloaded' });
-  for (let i = 0; i < 15; i++) {
+  const attempts = Math.max(1, Number(maxAttempts) || 30);
+  for (let i = 0; i < attempts; i++) {
     const rows = await readList(page, platform);
     if (rows) return rows;
-    await new Promise(resolve => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
   return null;
 }

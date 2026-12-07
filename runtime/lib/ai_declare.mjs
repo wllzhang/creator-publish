@@ -13,8 +13,22 @@ function sessionFor(page, tag, human) {
 /**
  * 抖音：在「自主声明」行选择「内容由AI生成」并点击弹窗确定。
  */
-export async function declareDouyinAiGenerated(page, { human = null } = {}) {
+export async function declareDouyinAiGenerated(page, { human = null, maxAttempts = 2 } = {}) {
   const h = sessionFor(page, 'dy', human);
+
+  // Guard: wait briefly if a prior Douyin cover editor modal is still closing/saving
+  for (let w = 0; w < 12; w++) {
+    const coverModalOpen = await page
+      .evaluate(() =>
+        Array.from(document.querySelectorAll('.dy-creator-content-modal, .semi-modal, [role="dialog"]')).some((m) => {
+          const r = m.getBoundingClientRect();
+          return r.width > 400 && r.height > 200 && /设置竖封面|设置横封面/.test(m.innerText || '');
+        }),
+      )
+      .catch(() => false);
+    if (!coverModalOpen) break;
+    await h.pause(700, 1000, '等待封面弹窗关闭');
+  }
 
   const hasDeclRow = await page.evaluate(() =>
     Array.from(document.querySelectorAll('div, span, label')).some(
@@ -61,6 +75,65 @@ export async function declareDouyinAiGenerated(page, { human = null } = {}) {
       };
     });
 
+  const isDeclModalOpen = () =>
+    page.evaluate(() =>
+      Array.from(document.querySelectorAll('.semi-modal, .dy-creator-content-modal, [role="dialog"]')).some((m) => {
+        const r = m.getBoundingClientRect();
+        return r.width > 120 && r.height > 80 && /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || '');
+      }),
+    );
+
+  const getRadioBox = () =>
+    page.evaluate(() => {
+      const modal = Array.from(document.querySelectorAll('.semi-modal, .dy-creator-content-modal, [role="dialog"]')).find((m) => {
+        const mr = m.getBoundingClientRect();
+        return mr.width > 120 && mr.height > 80 && /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || '');
+      });
+      if (!modal) return null;
+      const lbl = Array.from(modal.querySelectorAll('label.semi-radio, label, [role="radio"]')).find((el) =>
+        /内容由AI生成/.test(el.innerText || ''),
+      );
+      if (!lbl) return null;
+      // Prefer the visible left radio+text hit region instead of blank trailing whitespace on full-width labels
+      const inner = lbl.querySelector('.semi-radio-addon, .semi-radio-inner') || lbl;
+      const lr = lbl.getBoundingClientRect();
+      const ir = inner.getBoundingClientRect();
+      const target = ir.width > 12 && ir.height > 12 ? ir : { left: lr.left, top: lr.top, width: Math.min(lr.width, 240), height: lr.height };
+      if (target.width <= 0 || target.height <= 0) return null;
+      return {
+        x: target.left,
+        y: target.top,
+        width: target.width,
+        height: target.height,
+        vw: window.innerWidth || 1280,
+        vh: window.innerHeight || 720,
+      };
+    });
+
+  const getOkBox = () =>
+    page.evaluate(() => {
+      const modal = Array.from(document.querySelectorAll('.semi-modal, .dy-creator-content-modal, [role="dialog"]')).find((m) => {
+        const mr = m.getBoundingClientRect();
+        return mr.width > 120 && mr.height > 80 && /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || '');
+      });
+      if (!modal) return null;
+      const btn = Array.from(modal.querySelectorAll('button')).find(
+        (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '确定' && !b.disabled && !(b.className || '').includes('disabled'),
+      );
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+    });
+
+  const readDeclEcho = () =>
+    page.evaluate(() => {
+      const lbl = Array.from(document.querySelectorAll('div, span, label')).find(
+        (el) => el.childElementCount <= 1 && /^自主声明$/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
+      );
+      const section = lbl?.closest('section') || lbl?.parentElement?.parentElement;
+      return (section?.innerText || '').replace(/\s+/g, ' ').trim();
+    });
+
   const initial = await readDeclTrigger();
   if (!initial) {
     console.warn('[dy] 自主声明控件未找到');
@@ -71,83 +144,92 @@ export async function declareDouyinAiGenerated(page, { human = null } = {}) {
     return { ok: true, already: true, text: initial.text };
   }
 
-  await h.clickWithScroll(readDeclTrigger, { kind: 'button', step: 'dy_open_ai_modal' });
+  const attempts = Math.max(1, Number(maxAttempts) || 2);
+  let lastReason = 'modal not opened';
+  let lastText = '';
 
-  let modalReady = false;
-  for (let i = 0; i < 10; i++) {
-    await h.pause(300, 450);
-    modalReady = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).some((m) => {
-        const r = m.getBoundingClientRect();
-        return r.width > 120 && r.height > 80 && /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || '');
-      }),
-    );
-    if (modalReady) break;
-  }
-  if (!modalReady) {
-    console.warn('[dy] 自主声明弹窗未打开');
-    return { ok: false, reason: 'modal not opened' };
-  }
-
-  const getRadioBox = () =>
-    page.evaluate(() => {
-      const modal = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).find((m) =>
-        /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || ''),
-      );
-      if (!modal) return null;
-      const lbl = Array.from(modal.querySelectorAll('label.semi-radio, label, [role="radio"]')).find((el) =>
-        /内容由AI生成/.test(el.innerText || ''),
-      );
-      if (!lbl) return null;
-      const r = lbl.getBoundingClientRect();
-      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-    });
-
-  const radioClick = await h.clickWithScroll(getRadioBox, { kind: 'button', step: 'dy_select_ai_radio' });
-  if (!radioClick.ok) {
-    console.warn('[dy] 未找到「内容由AI生成」单选项');
-    return { ok: false, reason: 'radio not found' };
-  }
-  await h.pause(550, 950, '点选内容由AI生成后');
-
-  const getOkBox = () =>
-    page.evaluate(() => {
-      const modal = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"]')).find((m) =>
-        /对作品内容添加声明|请选择声明类型|内容由AI生成/.test(m.innerText || ''),
-      );
-      if (!modal) return null;
-      const btn = Array.from(modal.querySelectorAll('button')).find(
-        (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '确定' && !b.disabled && !(b.className || '').includes('disabled'),
-      );
-      if (!btn) return null;
-      const r = btn.getBoundingClientRect();
-      return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-    });
-
-  for (let i = 0; i < 6; i++) {
-    const okBox = await getOkBox();
-    if (okBox) {
-      await h.clickBox(okBox, { kind: 'button' });
-      break;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (attempt > 1) {
+      const cur = await readDeclTrigger();
+      if (cur?.already) {
+        console.log('DOUYIN_AI_DECLARED', cur.text);
+        return { ok: true, already: true, text: cur.text, attempts: attempt };
+      }
+      await h.pause(600, 1000, `重试打开抖音自主声明(${attempt}/${attempts})`);
     }
-    await h.pause(280, 420);
-  }
-  await h.pause(700, 1150, '确认AI自主声明后');
 
-  const after = await page.evaluate(() => {
-    const lbl = Array.from(document.querySelectorAll('div, span, label')).find(
-      (el) => el.childElementCount <= 1 && /^自主声明$/.test((el.innerText || '').trim()) && el.offsetWidth > 0,
-    );
-    const section = lbl?.closest('section') || lbl?.parentElement?.parentElement;
-    return (section?.innerText || '').replace(/\s+/g, ' ').trim();
-  });
-  const ok = /内容由AI生成/.test(after);
-  if (ok) {
-    console.log('DOUYIN_AI_DECLARED', after);
-    return { ok: true, text: after };
+    await h.clickWithScroll(readDeclTrigger, { kind: 'button', step: 'dy_open_ai_modal' });
+
+    let modalReady = false;
+    for (let i = 0; i < 12; i++) {
+      await h.pause(300, 450);
+      modalReady = await isDeclModalOpen();
+      if (modalReady) break;
+    }
+    if (!modalReady) {
+      lastReason = 'modal not opened';
+      console.warn(`[dy] 自主声明弹窗未打开 (attempt=${attempt}/${attempts})`);
+      continue;
+    }
+
+    const radioBox = await getRadioBox();
+    let radioClick = { ok: false };
+    if (radioBox) {
+      const inVp =
+        radioBox.x >= 4 &&
+        radioBox.y >= 4 &&
+        radioBox.x + radioBox.width <= radioBox.vw - 4 &&
+        radioBox.y + radioBox.height <= radioBox.vh - 4;
+      if (inVp) {
+        await h.clickBox(radioBox, { kind: 'button' });
+        radioClick = { ok: true, via: 'human_mouse' };
+      } else {
+        radioClick = await h.clickWithScroll(getRadioBox, { kind: 'button', step: 'dy_select_ai_radio' });
+      }
+    }
+    if (!radioClick.ok) {
+      lastReason = 'radio not found';
+      console.warn(`[dy] 未找到「内容由AI生成」单选项 (attempt=${attempt}/${attempts})`);
+      await h.pressKey('Escape');
+      continue;
+    }
+    await h.pause(550, 950, '点选内容由AI生成后');
+
+    let clickedOk = false;
+    for (let i = 0; i < 8; i++) {
+      const okBox = await getOkBox();
+      if (okBox) {
+        await h.clickBox(okBox, { kind: 'button' });
+        clickedOk = true;
+        break;
+      }
+      await h.pause(280, 420);
+    }
+    if (!clickedOk) {
+      lastReason = 'confirm button not enabled';
+      console.warn(`[dy] 自主声明「确定」按钮未启用 (attempt=${attempt}/${attempts})`);
+      await h.pressKey('Escape');
+      continue;
+    }
+
+    let after = '';
+    for (let i = 0; i < 6; i++) {
+      await h.pause(450, 750, i === 0 ? '确认AI自主声明后' : '');
+      after = await readDeclEcho();
+      if (/内容由AI生成/.test(after)) {
+        console.log('DOUYIN_AI_DECLARED', after);
+        return { ok: true, text: after, attempts: attempt };
+      }
+    }
+    lastReason = 'echo not confirmed';
+    lastText = after;
+    console.warn(`[dy] 自主声明回显未确认 (attempt=${attempt}/${attempts}):`, after);
+    if (await isDeclModalOpen()) {
+      await h.pressKey('Escape');
+    }
   }
-  console.warn('[dy] 自主声明回显未确认:', after);
-  return { ok: false, text: after };
+
+  return { ok: false, reason: lastReason, text: lastText };
 }
 
 /**

@@ -385,7 +385,14 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
     }
 
     const cardText = textOf(cardEl);
-    const generating = /生成中|截取中/.test(cardText) && !editBox;
+    const maskEl =
+      typeof cardEl.querySelector === 'function'
+        ? cardEl.querySelector('.vertical-mask-layer, .horizon-mask-layer, .horizontal-mask-layer, [class*="upload-mask"]')
+        : null;
+    const uploadLocked = Boolean(
+      (maskEl && isVisible(maskEl)) || /文件上传中|请等待完成后再编辑/.test(String(cardEl.textContent || '')),
+    );
+    const generating = uploadLocked || (/生成中|截取中/.test(cardText) && !editBox);
 
     return {
       found: true,
@@ -395,6 +402,7 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
       editBox,
       hasHiddenEditBtn,
       generating,
+      uploadLocked,
       cardText: cardText.slice(0, 80),
     };
   }
@@ -1116,6 +1124,8 @@ export async function uploadSingleChannelsCoverSlot(
     evalRoots = evalAllRoots,
     cardWaitTicks = 10,
     cardWaitPauseMs = [500, 800],
+    uploadLockWaitTicks = 60,
+    uploadLockWaitPauseMs = [1200, 1800],
     hoverPauseMs = [240, 420],
     openMaxAttempts = 2,
     dialogWaitTicks = 12,
@@ -1179,7 +1189,7 @@ export async function uploadSingleChannelsCoverSlot(
     }
   }
 
-  // 1. Wait briefly if this cover slot still shows 「生成中」 right after video upload
+  // 1. Wait briefly if this cover slot still shows 「生成中」 or an active upload-lock mask right after video upload
   let readyCard = null;
   for (let w = 0; w < cardWaitTicks; w++) {
     readyCard = await inspectCard();
@@ -1190,9 +1200,42 @@ export async function uploadSingleChannelsCoverSlot(
       await human.pause(cardWaitPauseMs[0], cardWaitPauseMs[1]);
     }
   }
+  if (readyCard?.uploadLocked && uploadLockWaitTicks > 0) {
+    console.warn(`[wxch] ${labelHint}(${ratioHint})检测到视频文件上传遮罩锁定，等待上传完成后再编辑封面...`);
+    for (let u = 0; u < uploadLockWaitTicks; u++) {
+      await human.pause(uploadLockWaitPauseMs[0], uploadLockWaitPauseMs[1]);
+      readyCard = await inspectCard();
+      if (readyCard && !readyCard.uploadLocked && !readyCard.generating) {
+        break;
+      }
+    }
+  }
   if (!readyCard || !(readyCard.editBox || readyCard.previewBox || readyCard.cardBox)) {
+    // Vertical videos on newer WeChat Channels merge 3:4 & share cards into one 「个人主页和分享卡片(3:4)」 slot
+    if (!meta.isVert) {
+      const vertCard = await evalRoots(
+        page,
+        inspectChannelsCoverCardInRoots,
+        getChannelsCoverSlotMeta('vertical'),
+      ).catch(() => null);
+      if (vertCard?.found && /个人主页.*分享卡片/.test(vertCard.cardText || '')) {
+        console.log(`[wxch] 检测到竖屏视频合并单卡「${vertCard.cardText}」，跳过独立 4:3 分享卡片槽位`);
+        return {
+          ok: true,
+          skipped: true,
+          slotKind: meta.slotKind,
+          labelHint,
+          ratioHint,
+          reason: 'merged_vertical_share_card',
+        };
+      }
+    }
     console.warn(`[wxch] 未找到${labelHint}(${ratioHint})封面编辑入口`);
     return recordFailure('card_not_found', `未找到${labelHint}(${ratioHint})封面卡片`);
+  }
+  if (readyCard.uploadLocked) {
+    console.warn(`[wxch] ${labelHint}(${ratioHint})封面卡片等待上传锁解除超时，仍显示「文件上传中」`);
+    return recordFailure('upload_still_in_progress', '视频文件仍在上传中，封面卡片被遮罩锁定');
   }
   if (readyCard.generating) {
     console.warn(`[wxch] ${labelHint}(${ratioHint})封面卡片等待 ${cardWaitTicks} 次后仍显示「生成中」，将继续尝试打开编辑弹窗`);

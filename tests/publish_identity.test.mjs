@@ -6,7 +6,8 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { uniqueNewDraft } from '../runtime/lib/draft_list.mjs';
+import { uniqueNewDraft, readDraftListFromRoots } from '../runtime/lib/draft_list.mjs';
+import vm from 'node:vm';
 import { guardDouyinStash } from '../runtime/lib/douyin_stash.mjs';
 import { explicitSubmission, kindlePageId, readKindleShelf } from '../runtime/lib/kdp_identity.mjs';
 
@@ -95,4 +96,74 @@ test('reopened editor must contain the expected content', async t => {
   assert.equal(xContentMatches({text:'first line of post correct ending', video:false, imageCount:0}), false);
   assert.equal(xContentMatches({text:'first line of post wrong ending', video:false, imageCount:0}), true);
   assert.equal(xContentMatches({text:'first line of post wrong ending', video:false, imageCount:1}), false);
+});
+
+test('readDraftListFromRoots deduplicates Wujie shadow + top-iframe mirrors and recognizes empty Channels draft box', () => {
+  const runSerialized = (roots, platform) => {
+    const fn = vm.runInNewContext(`(${readDraftListFromRoots.toString()})`, {});
+    const raw = fn(roots, platform);
+    return raw == null ? raw : JSON.parse(JSON.stringify(raw));
+  };
+
+  const makeDraftRow = (text) => {
+    const editEl = {
+      innerHTML: '<svg class="icon-edit"></svg>',
+      getBoundingClientRect: () => ({ x: 1220, y: 240, width: 32, height: 32 }),
+    };
+    const delEl = {
+      innerHTML: '<span class="weui-icon-outlined-delete"></span>',
+      getBoundingClientRect: () => ({ x: 1276, y: 240, width: 32, height: 32 }),
+    };
+    return {
+      dataset: {},
+      innerText: text,
+      parentElement: null,
+      getBoundingClientRect: () => ({ x: 188, y: 196, width: 1144, height: 118 }),
+      querySelectorAll: (sel) => (sel === '.opr-item' ? [editEl, delEl] : []),
+    };
+  };
+
+  const makeChannelsRoot = ({ items = [], hasEmptyClass = false, rootText = '' } = {}) => {
+    const scope = {
+      innerText: items.map((r) => r.innerText).join('\n'),
+      querySelector: (sel) => (hasEmptyClass && sel.includes('.empty') ? { className: 'empty' } : null),
+      querySelectorAll: (sel) => (sel === '.post-draft-item' ? items : []),
+    };
+    return {
+      body: { innerText: rootText },
+      querySelector: (sel) => (sel === '.draft-list-wrapper' ? scope : null),
+    };
+  };
+
+  // 1) Empty WeChat Channels box renders `.empty` + `草稿箱 (0)` -> MUST return [] (not null!)
+  const emptyRoots = [
+    { name: 'document', root: { body: { innerText: '视频号 · 助手' }, querySelector: () => null }, offsetX: 0, offsetY: 0 },
+    { name: 'wujie-shadow', root: makeChannelsRoot({ hasEmptyClass: true, rootText: '草稿箱 (0)' }), offsetX: 0, offsetY: 0 },
+    { name: 'top-iframe', root: makeChannelsRoot({ hasEmptyClass: true, rootText: '草稿箱 (0)' }), offsetX: 0, offsetY: 0 },
+  ];
+  const before = runSerialized(emptyRoots, 'weixin_channels');
+  assert.deepEqual(before, []);
+
+  // 2) Wujie mirrors the exact same 1 draft in both `wujie-shadow` and `top-iframe` -> MUST return 1 row (not 2!)
+  const itemA = makeDraftRow('猫一爪拍成爆款 2026年12月07日 21:12');
+  const mirroredRoots = [
+    { name: 'document', root: { body: { innerText: '视频号 · 助手' }, querySelector: () => null }, offsetX: 0, offsetY: 0 },
+    { name: 'top-iframe', root: makeChannelsRoot({ items: [itemA], rootText: '草稿箱 (1)' }), offsetX: 0, offsetY: 0 },
+    { name: 'wujie-shadow', root: makeChannelsRoot({ items: [itemA], rootText: '草稿箱 (1)' }), offsetX: 0, offsetY: 0 },
+  ];
+  const after = runSerialized(mirroredRoots, 'weixin_channels');
+  assert.equal(after.length, 1);
+  assert.equal(after[0].text, '猫一爪拍成爆款 2026年12月07日 21:12');
+  assert.ok(after[0].edit && after[0].edit.width === 32);
+
+  // 3) uniqueNewDraft succeeds cleanly with deduplicated before=[] and after=[1 row]
+  const matched = uniqueNewDraft(before, after, ['短标题', '猫一爪拍成爆款']);
+  assert.equal(matched, after[0]);
+
+  // 4) Loading state without `.draft-list-wrapper` still returns null so polling continues
+  const loadingRoots = [
+    { name: 'document', root: { body: { innerText: '视频号 · 助手' }, querySelector: () => null }, offsetX: 0, offsetY: 0 },
+    { name: 'wujie-shadow', root: { body: { innerText: '草稿箱' }, querySelector: () => null }, offsetX: 0, offsetY: 0 },
+  ];
+  assert.equal(runSerialized(loadingRoots, 'weixin_channels'), null);
 });

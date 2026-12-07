@@ -223,129 +223,185 @@ async function uploadDouyinCovers(page, human, { vertical, horizontal }) {
   if (horizontal) await uploadSingleSlot('设置横封面', horizontal);
 
   // Confirm cover modal with 「完成」
-  const getDoneBtnBox = () =>
+  const readCoverModalState = () =>
     page.evaluate(() => {
-      const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
+      const modals = Array.from(document.querySelectorAll('.semi-modal, .dy-creator-content-modal, [role="dialog"], [class*="modal"]')).filter(
         (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
       );
       const modal = modals[modals.length - 1];
-      if (!modal) return null;
-      const btn = Array.from(modal.querySelectorAll('button')).find((b) => {
-        const t = (b.innerText || '').replace(/\s+/g, '').trim();
-        return t === '完成' && !b.disabled && b.getBoundingClientRect().width > 20;
-      });
-      if (!btn) return null;
-      let scroller = null;
-      for (let el = btn.parentElement; el && el !== document.body; el = el.parentElement) {
-        try {
-          const st = getComputedStyle(el);
-          if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight - el.clientHeight > 8) {
-            scroller = el;
-            break;
-          }
-        } catch {
-          /* ignore */
-        }
+      if (!modal) {
+        return { open: false, saving: false, doneBox: null, doneDisabled: false, closeBox: null, vw: window.innerWidth || 1280, vh: window.innerHeight || 720 };
       }
-      const container = scroller || modal.closest('.semi-modal-wrap, [class*="modal-wrap"]') || modal;
-      const cr = container.getBoundingClientRect();
-      const containerBox =
-        cr.width > 120 && cr.height > 120
-          ? { x: cr.left, y: cr.top, width: cr.width, height: cr.height }
-          : null;
-      const r = btn.getBoundingClientRect();
-      return { x: r.left, y: r.top, width: r.width, height: r.height, containerBox };
-    });
-
-  const waitCoverModalClosed = async (maxTicks = 12) => {
-    for (let i = 0; i < maxTicks; i++) {
-      await human.pause(600, 900);
-      const stillOpen = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).some(
-          (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面/.test(m.innerText || ''),
-        ),
+      const btn = Array.from(modal.querySelectorAll('button')).find(
+        (b) => (b.innerText || '').replace(/\s+/g, '').trim() === '完成' && b.getBoundingClientRect().width > 20,
       );
-      if (!stillOpen) return true;
-    }
-    return false;
-  };
-
-  const doneClicked = await human.clickWithScroll(getDoneBtnBox, {
-    kind: 'button',
-    step: 'dy_cover_modal_done',
-  });
-
-  let closed = doneClicked.ok ? await waitCoverModalClosed(12) : false;
-
-  // Recovery when Semi Design cover modal's 「完成」 button renders below the visible viewport
-  // and wheel scrolling over the modal/canvas did not bring it into clickable view.
-  if (!closed) {
-    const centered = await page.evaluate(() => {
-      const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
-        (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
-      );
-      const modal = modals[modals.length - 1];
-      if (!modal) return null;
-      const btn = Array.from(modal.querySelectorAll('button')).find((b) => {
-        const t = (b.innerText || '').replace(/\s+/g, '').trim();
-        return t === '完成' && !b.disabled && b.getBoundingClientRect().width > 20;
+      const doneDisabled = Boolean(btn && (btn.disabled || /disabled|loading/i.test(String(btn.className || ''))));
+      const hasSpinner = Array.from(modal.querySelectorAll('.semi-spin, .semi-spin-wrapper, [class*="spin"], [class*="loading"]')).some((el) => {
+        if (el.closest('[class*="recommend"]')) return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 12 && r.height > 12;
       });
-      if (!btn) return null;
-      btn.scrollIntoView({ block: 'center', inline: 'center' }); // @fingerprint-fallback: semi-modal cover confirm below viewport
-      const r = btn.getBoundingClientRect();
+      let doneBox = null;
+      if (btn && !doneDisabled) {
+        let scroller = null;
+        for (let el = btn.parentElement; el && el !== document.body; el = el.parentElement) {
+          try {
+            const st = getComputedStyle(el);
+            if (/(auto|scroll)/.test(st.overflowY) && el.scrollHeight - el.clientHeight > 8) {
+              scroller = el;
+              break;
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        const container = scroller || modal.closest('.semi-modal-wrap, .dy-creator-content-modal-wrap, [class*="modal-wrap"]') || modal;
+        const cr = container.getBoundingClientRect();
+        const containerBox =
+          cr.width > 120 && cr.height > 120
+            ? { x: cr.left, y: cr.top, width: cr.width, height: cr.height }
+            : null;
+        const r = btn.getBoundingClientRect();
+        doneBox = { x: r.left, y: r.top, width: r.width, height: r.height, containerBox };
+      }
+      const closeEl = Array.from(
+        modal.querySelectorAll('.semi-modal-close, .dy-creator-content-modal-close, [class*="modal-close"], [aria-label="close"], [aria-label="关闭"]'),
+      ).find((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width >= 12 && r.height >= 12;
+      });
+      const cr2 = closeEl?.getBoundingClientRect();
+      const closeBox = cr2 ? { x: cr2.left, y: cr2.top, width: cr2.width, height: cr2.height } : null;
       return {
-        x: r.left,
-        y: r.top,
-        width: r.width,
-        height: r.height,
+        open: true,
+        saving: doneDisabled || hasSpinner,
+        doneBox,
+        doneDisabled,
+        closeBox,
         vw: window.innerWidth || 1280,
         vh: window.innerHeight || 720,
       };
     });
 
-    if (centered) {
-      await human.pause(240, 420);
-      const latest = (await getDoneBtnBox()) || centered;
-      const visLeft = Math.max(4, latest.x);
-      const visRight = Math.min(centered.vw - 4, latest.x + latest.width);
-      const visTop = Math.max(4, latest.y);
-      const visBottom = Math.min(centered.vh - 4, latest.y + latest.height);
-      const visW = visRight - visLeft;
-      const visH = visBottom - visTop;
-      if (visW >= Math.min(18, latest.width * 0.55) && visH >= Math.min(14, latest.height * 0.55)) {
-        await human.clickBox({ x: visLeft, y: visTop, width: visW, height: visH }, { kind: 'button' });
-      } else {
-        human.telemetry?.recordFallback({
-          code: 'FALLBACK_DOM_CLICK',
-          severity: 'high',
-          step: 'dy_cover_modal_done',
-          message: '抖音封面弹窗「完成」按钮在 scrollIntoView 后仍被视口裁剪，已降级为 DOM click',
-          recommendation: '建议保持 Ego Lite 窗口高度 >= 760px',
+  const getDoneBtnBox = () => readCoverModalState().then((st) => st?.doneBox || null);
+
+  const waitCoverModalClosed = async (maxTicks = 35) => {
+    for (let i = 0; i < maxTicks; i++) {
+      await human.pause(700, 1000);
+      const st = await readCoverModalState();
+      if (!st.open) return true;
+    }
+    return false;
+  };
+
+  let doneClicked = { ok: false };
+  const preDoneState = await readCoverModalState();
+  if (preDoneState.doneBox) {
+    const b = preDoneState.doneBox;
+    const inVp = b.x >= 4 && b.y >= 4 && b.x + b.width <= preDoneState.vw - 4 && b.y + b.height <= preDoneState.vh - 4;
+    if (inVp) {
+      await human.clickBox(b, { kind: 'button' });
+      doneClicked = { ok: true, via: 'human_mouse', box: b };
+    } else {
+      doneClicked = await human.clickWithScroll(getDoneBtnBox, {
+        kind: 'button',
+        step: 'dy_cover_modal_done',
+      });
+    }
+  } else {
+    doneClicked = await human.clickWithScroll(getDoneBtnBox, {
+      kind: 'button',
+      step: 'dy_cover_modal_done',
+    });
+  }
+
+  let closed = doneClicked.ok ? await waitCoverModalClosed(35) : false;
+
+  // Recovery ONLY if modal is still open AND NOT actively saving/uploading (never interrupt active save!)
+  if (!closed) {
+    const postState = await readCoverModalState();
+    if (postState.open && !postState.saving && postState.doneBox && !postState.doneDisabled) {
+      const centered = await page.evaluate(() => {
+        const modals = Array.from(document.querySelectorAll('.semi-modal, .dy-creator-content-modal, [role="dialog"], [class*="modal"]')).filter(
+          (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+        );
+        const modal = modals[modals.length - 1];
+        if (!modal) return null;
+        const btn = Array.from(modal.querySelectorAll('button')).find((b) => {
+          const t = (b.innerText || '').replace(/\s+/g, '').trim();
+          return t === '完成' && !b.disabled && b.getBoundingClientRect().width > 20;
         });
-        await page.evaluate(() => {
-          const modals = Array.from(document.querySelectorAll('.semi-modal, [role="dialog"], [class*="modal"]')).filter(
-            (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
-          );
-          const modal = modals[modals.length - 1];
-          const btn = modal && Array.from(modal.querySelectorAll('button')).find((b) => {
-            const t = (b.innerText || '').replace(/\s+/g, '').trim();
-            return t === '完成' && !b.disabled;
+        if (!btn) return null;
+        btn.scrollIntoView({ block: 'center', inline: 'center' }); // @fingerprint-fallback: semi-modal cover confirm below viewport
+        const r = btn.getBoundingClientRect();
+        return {
+          x: r.left,
+          y: r.top,
+          width: r.width,
+          height: r.height,
+          vw: window.innerWidth || 1280,
+          vh: window.innerHeight || 720,
+        };
+      });
+
+      if (centered) {
+        await human.pause(240, 420);
+        const latest = (await getDoneBtnBox()) || centered;
+        const visLeft = Math.max(4, latest.x);
+        const visRight = Math.min(centered.vw - 4, latest.x + latest.width);
+        const visTop = Math.max(4, latest.y);
+        const visBottom = Math.min(centered.vh - 4, latest.y + latest.height);
+        const visW = visRight - visLeft;
+        const visH = visBottom - visTop;
+        if (visW >= Math.min(18, latest.width * 0.55) && visH >= Math.min(14, latest.height * 0.55)) {
+          await human.clickBox({ x: visLeft, y: visTop, width: visW, height: visH }, { kind: 'button' });
+        } else {
+          human.telemetry?.recordFallback({
+            code: 'FALLBACK_DOM_CLICK',
+            severity: 'high',
+            step: 'dy_cover_modal_done',
+            message: '抖音封面弹窗「完成」按钮在 scrollIntoView 后仍被视口裁剪，已降级为 DOM click',
+            recommendation: '建议保持 Ego Lite 窗口高度 >= 760px',
           });
-          if (btn) btn.click(); // @fingerprint-fallback: semi-modal cover confirm clipped after scrollIntoView
-        });
+          await page.evaluate(() => {
+            const modals = Array.from(document.querySelectorAll('.semi-modal, .dy-creator-content-modal, [role="dialog"], [class*="modal"]')).filter(
+              (m) => m.getBoundingClientRect().width > 400 && /设置竖封面|设置横封面|上传封面/.test(m.innerText || ''),
+            );
+            const modal = modals[modals.length - 1];
+            const btn = modal && Array.from(modal.querySelectorAll('button')).find((b) => {
+              const t = (b.innerText || '').replace(/\s+/g, '').trim();
+              return t === '完成' && !b.disabled;
+            });
+            if (btn) btn.click(); // @fingerprint-fallback: semi-modal cover confirm clipped after scrollIntoView
+          });
+        }
+        closed = await waitCoverModalClosed(20);
       }
-      closed = await waitCoverModalClosed(12);
+    } else if (!postState.open) {
+      closed = true;
     }
   }
 
+  // Ensure a stuck cover modal never stays open and blocks downstream steps (e.g. 「自主声明」)
   if (!closed) {
-    await human.pressKey('Escape');
-    await human.pause(500, 800);
+    const stuck = await readCoverModalState();
+    if (stuck.open && stuck.closeBox) {
+      await human.clickBox(stuck.closeBox, { kind: 'button' });
+      closed = await waitCoverModalClosed(6);
+    }
+    if (!closed) {
+      await human.pressKey('Escape');
+      closed = await waitCoverModalClosed(4);
+    }
   }
   if (uploadedSlots.length) {
     console.log('DOUYIN_COVER_SET:', JSON.stringify({ slots: uploadedSlots, closed }));
   }
-  return { ok: uploadedSlots.length > 0 && closed, slots: uploadedSlots };
+  return {
+    ok: uploadedSlots.length > 0 && closed,
+    slots: uploadedSlots,
+    reason: uploadedSlots.length === 0 ? 'no_slots_uploaded' : closed ? null : 'cover_modal_not_closed',
+  };
 }
 
 async function pickDouyinTopicSuggestion(page, human, keyword) {
@@ -995,17 +1051,51 @@ try {
 
   if (coverVertical || coverHorizontal) {
     try {
-      await uploadDouyinCovers(page, human, { vertical: coverVertical, horizontal: coverHorizontal });
+      const coverRes = await uploadDouyinCovers(page, human, { vertical: coverVertical, horizontal: coverHorizontal });
+      if (!coverRes?.ok && !coverRes?.skipped) {
+        telemetry.recordFallback({
+          code: 'COVER_UPLOAD_SLOT_FAILED',
+          severity: 'medium',
+          step: 'dy_cover_upload',
+          message: `抖音自定义封面设置未确认（reason=${coverRes?.reason || 'unconfirmed'}, slots=${JSON.stringify(coverRes?.slots || [])}）`,
+          recommendation: '请在保留打开的抖音发布页中手动检查并补传自定义封面',
+        });
+      }
     } catch (e) {
-      console.warn('[dy] 自定义封面设置 note:', String(e?.message || e).slice(0, 140));
+      const msg = String(e?.message || e).slice(0, 140);
+      console.warn('[dy] 自定义封面设置 note:', msg);
+      telemetry.recordFallback({
+        code: 'COVER_UPLOAD_SLOT_FAILED',
+        severity: 'medium',
+        step: 'dy_cover_upload',
+        message: `抖音自定义封面设置发生异常：${msg}`,
+        recommendation: '请在保留打开的抖音发布页中手动检查并补传自定义封面',
+      });
     }
   }
 
   if (job.aiGenerated === true) {
     try {
-      await declareDouyinAiGenerated(page, { human });
+      const aiRes = await declareDouyinAiGenerated(page, { human });
+      if (!aiRes?.ok) {
+        telemetry.recordFallback({
+          code: 'AI_DECLARE_FAILED',
+          severity: 'high',
+          step: 'dy_ai_declare',
+          message: `抖音「自主声明 → 内容由AI生成」设置失败（reason=${aiRes?.reason || 'unconfirmed'}, text="${aiRes?.text || ''}"）`,
+          recommendation: '请在保留打开的抖音发布页中手动点击「自主声明 → 内容由AI生成」后再发布',
+        });
+      }
     } catch (e) {
-      console.warn('[dy] 自主声明 note:', String(e?.message || e).slice(0, 120));
+      const msg = String(e?.message || e).slice(0, 120);
+      console.warn('[dy] 自主声明 note:', msg);
+      telemetry.recordFallback({
+        code: 'AI_DECLARE_FAILED',
+        severity: 'high',
+        step: 'dy_ai_declare',
+        message: `抖音「自主声明 → 内容由AI生成」设置异常：${msg}`,
+        recommendation: '请在保留打开的抖音发布页中手动点击「自主声明 → 内容由AI生成」后再发布',
+      });
     }
   }
 

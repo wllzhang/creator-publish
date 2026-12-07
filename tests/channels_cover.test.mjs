@@ -1276,6 +1276,203 @@ test('channels_cover: records structured non-fatal telemetry fallback when a req
   assert.match(formatHumanRiskCard(report), /COVER_UPLOAD_SLOT_FAILED/);
 });
 
+test('channels_cover: detects .vertical-mask-layer / 文件上传中 upload lock and waits until lock clears before clicking', async () => {
+  const lockedCardWrap = createMockElement({
+    className: 'vertical-cover-wrap img-popover-wrap',
+    rect: { left: 680, top: 185, width: 74, height: 98 },
+    children: [
+      createMockElement({
+        className: 'vertical-img-wrap',
+        rect: { left: 680, top: 185, width: 74, height: 98 },
+        children: [
+          createMockElement({
+            className: 'vertical-mask-layer',
+            rect: { left: 680, top: 185, width: 74, height: 98 },
+          }),
+          createMockElement({
+            className: 'weui-desktop-popover',
+            style: { display: 'none' },
+            rect: { left: 600, top: 120, width: 220, height: 40 },
+            innerText: '文件上传中，请等待完成后再编辑',
+          }),
+          createMockElement({
+            tagName: 'IMG',
+            className: 'cover-img-vertical',
+            rect: { left: 680, top: 185, width: 74, height: 98 },
+          }),
+        ],
+      }),
+      createMockElement({
+        className: 'cover-tips',
+        rect: { left: 680, top: 291, width: 74, height: 36 },
+        innerText: '个人主页和分享卡片(3:4)',
+      }),
+    ],
+  });
+  const shadowRoot = createMockElement({ tagName: 'DIV', children: [lockedCardWrap] });
+  const inspected = runSerializedRootCallback(
+    inspectChannelsCoverCardInRoots,
+    [{ name: 'wujie-shadow', root: shadowRoot, offsetX: 0, offsetY: 0 }],
+    getChannelsCoverSlotMeta('vertical'),
+  );
+  assert.equal(inspected.found, true);
+  assert.equal(inspected.uploadLocked, true);
+  assert.equal(inspected.generating, true);
+
+  // Verify uploadSingleChannelsCoverSlot waits for uploadLocked to clear before opening modal
+  let inspectCalls = 0;
+  let cardClickedAtCall = -1;
+  let modalOpen = false;
+  const evalRoots = async (_page, fn) => {
+    if (fn === inspectChannelsCoverCardInRoots) {
+      inspectCalls++;
+      const stillLocked = inspectCalls <= 3;
+      return {
+        found: true,
+        root: 'wujie-shadow',
+        cardBox: { x: 680, y: 185, width: 74, height: 98 },
+        previewBox: { x: 680, y: 185, width: 74, height: 98 },
+        editBox: stillLocked ? null : { x: 680, y: 185, width: 74, height: 98 },
+        hasHiddenEditBtn: stillLocked,
+        generating: stillLocked,
+        uploadLocked: stillLocked,
+      };
+    }
+    if (!modalOpen) {
+      return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
+    }
+    return {
+      open: true,
+      root: 'wujie-shadow',
+      uploadButton: { x: 638, y: 578, width: 48, height: 63, text: '上传封面', root: 'wujie-shadow' },
+      fileInput: null,
+      confirmButton: { x: 1054, y: 738, width: 100, height: 32, text: '确认', disabled: false, root: 'wujie-shadow' },
+      closeButton: null,
+      scopeCount: 1,
+    };
+  };
+
+  const mockPage = {
+    async waitForFileChooser() {
+      return { async setFiles() {} };
+    },
+  };
+  const mockHuman = {
+    state: { viewport: { width: 1440, height: 900 } },
+    async pause() {},
+    async scrollToBox(fn) {
+      return fn();
+    },
+    async moveTo() {},
+    async clickBox(box) {
+      if (box.x === 680) {
+        cardClickedAtCall = inspectCalls;
+        modalOpen = true;
+      }
+    },
+    async clickWithScroll(getBox) {
+      const b = await getBox();
+      if (b && b.text === '确认') modalOpen = false;
+      return { ok: Boolean(b) };
+    },
+    async pressKey() {},
+  };
+
+  const res = await uploadSingleChannelsCoverSlot(mockPage, mockHuman, {
+    slotKind: 'vertical',
+    filePath: '/tmp/cover_3x4.png',
+    evalRoots,
+    cardWaitTicks: 1,
+    cardWaitPauseMs: [1, 2],
+    uploadLockWaitTicks: 5,
+    uploadLockWaitPauseMs: [1, 2],
+    hoverPauseMs: [1, 2],
+    dialogWaitTicks: 2,
+    dialogPollPauseMs: [1, 2],
+    previewPauseMs: [1, 2],
+    confirmWaitTicks: 2,
+    confirmWaitPauseMs: [1, 2],
+    confirmSettlePauseMs: [1, 2],
+    closeMaxTicks: 4,
+    closePollPauseMs: [1, 2],
+    confirmClosePauseMs: [1, 2],
+  });
+  assert.equal(res.ok, true);
+  assert.ok(cardClickedAtCall >= 4, `expected click only after uploadLock cleared (>=4), got ${cardClickedAtCall}`);
+
+  // When upload lock NEVER clears, fail cleanly with upload_still_in_progress telemetry
+  const telemetry = createTelemetryReporter({ platform: 'weixin_channels', mode: 'ready' });
+  const stuckRes = await uploadSingleChannelsCoverSlot(mockPage, mockHuman, {
+    slotKind: 'vertical',
+    filePath: '/tmp/cover_3x4.png',
+    telemetry,
+    evalRoots: async (_p, fn) =>
+      fn === inspectChannelsCoverCardInRoots
+        ? {
+            found: true,
+            root: 'wujie-shadow',
+            cardBox: { x: 680, y: 185, width: 74, height: 98 },
+            previewBox: { x: 680, y: 185, width: 74, height: 98 },
+            editBox: null,
+            generating: true,
+            uploadLocked: true,
+          }
+        : { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 },
+    cardWaitTicks: 1,
+    cardWaitPauseMs: [1, 2],
+    uploadLockWaitTicks: 2,
+    uploadLockWaitPauseMs: [1, 2],
+    closeMaxTicks: 2,
+    closePollPauseMs: [1, 2],
+    confirmClosePauseMs: [1, 2],
+  });
+  assert.equal(stuckRes.ok, false);
+  assert.equal(stuckRes.reason, 'upload_still_in_progress');
+  assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks[0].code, 'COVER_UPLOAD_SLOT_FAILED');
+});
+
+test('channels_cover: gracefully skips horizontal 4:3 slot when vertical video merges into 个人主页和分享卡片(3:4)', async () => {
+  const telemetry = createTelemetryReporter({ platform: 'weixin_channels', mode: 'ready' });
+  const evalRoots = async (_page, fn, cfg) => {
+    if (fn === inspectChannelsCoverCardInRoots) {
+      if (cfg?.isVert) {
+        return {
+          found: true,
+          root: 'wujie-shadow',
+          cardBox: { x: 680, y: 185, width: 74, height: 98 },
+          previewBox: { x: 680, y: 185, width: 74, height: 98 },
+          editBox: { x: 680, y: 185, width: 74, height: 98 },
+          hasHiddenEditBtn: true,
+          generating: false,
+          uploadLocked: false,
+          cardText: '编辑 个人主页和分享卡片(3:4)',
+        };
+      }
+      return null;
+    }
+    return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
+  };
+  const mockHuman = {
+    state: { viewport: { width: 1440, height: 900 } },
+    async pause() {},
+  };
+  const res = await uploadSingleChannelsCoverSlot({}, mockHuman, {
+    slotKind: 'horizontal',
+    filePath: '/tmp/cover_4x3.png',
+    telemetry,
+    evalRoots,
+    cardWaitTicks: 1,
+    cardWaitPauseMs: [1, 2],
+    closeMaxTicks: 2,
+    closePollPauseMs: [1, 2],
+    confirmClosePauseMs: [1, 2],
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.skipped, true);
+  assert.equal(res.reason, 'merged_vertical_share_card');
+  assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks.length, 0);
+});
+
 test('channels_cover: passes static anti-pattern scan with zero violations', () => {
   const scan = scanCodebaseAntiPatterns(RUNTIME_DIR);
   assert.ok(scan.scannedFiles.includes('lib/channels_cover.mjs'), 'expected lib/channels_cover.mjs in static scan');
