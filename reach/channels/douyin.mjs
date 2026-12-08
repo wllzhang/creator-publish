@@ -3,7 +3,8 @@ import { assertPublicHttpUrl, hostMatches } from '../lib/security.mjs';
 
 export default {
   name: 'douyin',
-  description: '抖音视频搜索、详情文案与评论查看（本地 Ego 指定 Profile 新建 TaskSpace 读取，遇滑块严格熔断）',
+  description:
+    '抖音视频搜索、详情文案与评论查看（本地 Ego 指定 Profile 读取，遇滑块严格熔断；正片下载/抽帧/转写可联动 captae MCP，见 reach/docs/video-captae.md）',
   tier: 'ego',
   readOnly: true,
   loginUrl: 'https://www.douyin.com',

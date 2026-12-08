@@ -230,6 +230,13 @@ export async function main(argv = process.argv.slice(2)) {
         yt_dlp: Boolean(ytdlpPath),
         cua_driver: Boolean(cuaDriverPath),
       },
+      mcp_integrations: {
+        captae: {
+          doc: 'reach/docs/video-captae.md',
+          tools: ['download', 'share_video', 'subtitle', 'library_query', 'search_cues', 'get_cues'],
+          scope: 'Optional Agent-level MCP server for video download, local faster-whisper ASR/subtitles, and keyframe inspection',
+        },
+      },
       channels_loaded: channelsMap.size,
       active_cooldowns: activeCooldowns,
       regressions: getRegressions(),

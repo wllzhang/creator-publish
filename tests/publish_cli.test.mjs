@@ -156,6 +156,9 @@ test('reach/cli.mjs channels and doctor output valid read-only JSON envelopes', 
   assert.equal(docJson.meta.read_only, true);
   assert.equal(docJson.items[0].channels_loaded, 13);
   assert.ok('cua_driver' in docJson.items[0].optional_tools);
+  assert.equal(docJson.items[0].mcp_integrations?.captae?.doc, 'reach/docs/video-captae.md');
+  assert.ok(docJson.items[0].mcp_integrations?.captae?.tools?.includes('share_video'));
+  assert.ok(fs.existsSync(path.join(ROOT, 'reach', 'docs', 'video-captae.md')));
   assert.ok(!('bridge_configured' in docJson.items[0]));
   assert.ok('searxng' in docJson.items[0]);
 });

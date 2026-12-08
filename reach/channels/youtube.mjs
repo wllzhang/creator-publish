@@ -365,7 +365,9 @@ export default {
             const url = `https://www.youtube.com/watch?v=${videoId}`;
             const tracks = player.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
             if (tracks.length === 0) {
-              throw new ReachError('NOT_FOUND', `该视频暂无可用字幕轨道 (${videoId})`);
+              throw new ReachError('NOT_FOUND', `该视频暂无可用字幕轨道 (${videoId})`, {
+                hint: '该视频无官方字幕轨道。若当前会话已接入 captae MCP，可调用 captae.share_video 或 captae.subtitle 自动走本机 faster-whisper 转写（详见 reach/docs/video-captae.md）。',
+              });
             }
             const track = pickCaptionTrack(tracks, params.lang);
             let cues = [];

@@ -69,6 +69,18 @@ function finalizeItems(items = [], compact = false) {
   }));
 }
 
+const CAPTAE_VIDEO_ACTIONS = {
+  douyin: new Set(['read']),
+  bilibili: new Set(['read', 'subtitle']),
+  youtube: new Set(['read', 'subtitle']),
+  xiaohongshu: new Set(['read']),
+  x: new Set(['read']),
+};
+
+function supportsCaptaeVideoDoc(channel, action) {
+  return Boolean(CAPTAE_VIDEO_ACTIONS[channel]?.has(action));
+}
+
 function currentExecutionHost(hasLocalEgo) {
   if (process.platform === 'win32') return 'windows-local';
   return hasLocalEgo ? 'local-ego' : 'linux-headless';
@@ -209,6 +221,7 @@ export async function dispatch(
               details: {
                 ...(delegateNode ? { recommended_node: delegateNode } : {}),
                 delegation: 'T3 Code delegate_task',
+                ...(supportsCaptaeVideoDoc(channel, action) ? { captae_mcp_doc: 'reach/docs/video-captae.md' } : {}),
               },
             },
           );

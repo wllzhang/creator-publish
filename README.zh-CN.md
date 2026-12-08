@@ -5,7 +5,7 @@
 
 面向 AI Agent 的一体化多平台**只读资料检索（`reach/`）**与**草稿优先内容发布（`runtime/`）**技能。
 
-- **Part A（`node reach/cli.mjs`）**：严格只读的多平台资料检索，覆盖 13 个渠道（Web 支持可选自建 SearXNG + DuckDuckGo + 直连/Jina、GitHub、YouTube、Bilibili、V2EX、Reddit、微信文章、微信视频号、小红书、X、知乎、抖音、雪球），并附本机桌面微信 + `cua-driver` 视频号只读看片与作者主页查看指南（[`reach/docs/weixin-channels-desktop.md`](reach/docs/weixin-channels-desktop.md)）。
+- **Part A（`node reach/cli.mjs`）**：严格只读的多平台资料检索，覆盖 13 个渠道（Web 支持可选自建 SearXNG + DuckDuckGo + 直连/Jina、GitHub、YouTube、Bilibili、V2EX、Reddit、微信文章、微信视频号、小红书、X、知乎、抖音、雪球），并附可选的 `captae` MCP 视频下载/转写/关键帧拆解联动指南（[`reach/docs/video-captae.md`](reach/docs/video-captae.md)）与本机桌面微信 + `cua-driver` 视频号只读看片与作者主页查看指南（[`reach/docs/weixin-channels-desktop.md`](reach/docs/weixin-channels-desktop.md)）。
 - **Part B（`node runtime/run.mjs`）**：草稿优先多平台创作者发布。传入 `profileId` + `platform` + 明确字段值或绝对文件路径即可；不管理内容目录、不维护账号表、不负责内容创作。
 
 ## 安装

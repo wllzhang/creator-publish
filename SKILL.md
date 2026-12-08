@@ -5,7 +5,8 @@ description: >-
   strictly read-only research across Web (optional SearXNG + DuckDuckGo + direct/Jina),
   GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, WeChat Channels (weixin.qq.com/sph/*
   metadata + local desktop WeChat read-only inspection playbook), Xiaohongshu, X, Zhihu,
-  Douyin, and Xueqiu using public-first backends or local Ego Lite sessions. Part B (runtime/run.mjs):
+  Douyin, and Xueqiu using public-first backends or local Ego Lite sessions, plus optional
+  local Captae MCP linkage for video download, ASR/subtitles, and keyframe inspection. Part B (runtime/run.mjs):
   draft-first multi-platform publishing with explicit profileId + platform + field values
   or absolute file paths (no content directories, no account roster, no content authoring).
 ---
@@ -51,8 +52,9 @@ node reach/cli.mjs check [channel]
 2. **Public-first channels**: `web`, `github`, `v2ex`, `youtube`, `bilibili` (`hot`/`read`/`search`), `wechat` (direct article), `weixin_channels` (`weixin.qq.com/sph/*` preview metadata & stats), and `reddit` try zero-browser public endpoints first and work directly on both desktop and headless Linux nodes.
 3. **Local Ego authenticated channels**: `xiaohongshu`, `x`, `zhihu`, `douyin`, `xueqiu`, `bilibili` (`subtitle`/`comments`), and JS-rendered `web`/`wechat`/`weixin_channels` run inside an isolated, short-lived Agent `TaskSpace` under local `ego-browser` and close cleanly in `finally` without touching user tabs.
 4. **WeChat Channels (`weixin_channels`) two-stage inspection**: `node reach/cli.mjs read "https://weixin.qq.com/sph/<id>"` extracts structured metadata (author, full caption, date, location, cover/avatar URLs, and 4-way stats: likes/shares/favorites/comments) via the public preview page (falling back to Ego). Because Web preview playback is gated behind a WeChat QR modal (never bypass it), whenever you need to watch the actual video frames/subtitles or inspect the author's full profile feed, follow [`reach/docs/weixin-channels-desktop.md`](reach/docs/weixin-channels-desktop.md) using the user's logged-in desktop WeChat client + `cua-driver` (check `optional_tools.cua_driver` in `doctor`, or delegate from headless nodes to a desktop node).
-5. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a hint to delegate to a desktop node with local Ego Lite (optionally set `EGO_DELEGATE_NODE`). Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
-6. **Profile precedence**: `--profile-id` > `channel_profiles[channel]` > `default_profile` (in `~/.ego-reach/config.json`) > Ego default.
+5. **Video deep inspection via optional `captae` MCP (`reach/docs/video-captae.md`)**: When the current Agent session exposes `captae` MCP tools (`download`, `share_video`, `subtitle`, `library_query`, `search_cues`, `get_cues`), pair `reach/cli.mjs` (search, stats, comments) with `captae` whenever you need actual video frames, local `faster-whisper` ASR/subtitles, or downloaded media across Douyin (including `v.douyin.com` short links), Bilibili, YouTube, Xiaohongshu, X, and 1500+ sites. Always check `captae.library_query` first to reuse existing library items, use `captae.share_video` for one-shot transcript + keyframes, and use `captae.subtitle` + `captae.get_cues` when platform captions are missing or login-gated. WeChat Channels (`weixin.qq.com/sph/*`) still uses desktop WeChat + `cua-driver` because Web preview playback is QR-gated.
+6. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a hint to delegate to a desktop node with local Ego Lite (optionally set `EGO_DELEGATE_NODE`). Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
+7. **Profile precedence**: `--profile-id` > `channel_profiles[channel]` > `default_profile` (in `~/.ego-reach/config.json`) > Ego default.
 
 ### Research Safety Rules
 

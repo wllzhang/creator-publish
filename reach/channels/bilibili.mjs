@@ -54,7 +54,8 @@ async function fetchBiliJson(url, timeoutMs = 15_000) {
 
 export default {
   name: 'bilibili',
-  description: 'B站热门、搜索、视频详情（公开 API 优先）与字幕/评论（Ego 登录态）',
+  description:
+    'B站热门、搜索、视频详情（公开 API 优先）与字幕/评论（Ego 登录态；正片抽帧/无字幕 ASR/下载可联动 captae MCP，见 reach/docs/video-captae.md）',
   tier: 'hybrid',
   readOnly: true,
   loginUrl: 'https://www.bilibili.com',

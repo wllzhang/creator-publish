@@ -165,6 +165,23 @@ test('headless node returns NEED_LOCAL_EGO with generic delegation hint and opti
     );
     assert.equal(withNode.ok, false);
     assert.equal(withNode.error.details.recommended_node, 'my-desktop');
+    assert.equal(withNode.error.details.captae_mcp_doc, undefined);
+
+    const videoRead = await dispatch(
+      { channel: 'douyin', action: 'read', params: { url: 'https://v.douyin.com/demo123/' } },
+      { channelsMap, homeDir, findEgoExe: () => null },
+    );
+    assert.equal(videoRead.ok, false);
+    assert.equal(videoRead.error.code, 'NEED_LOCAL_EGO');
+    assert.equal(videoRead.error.details.captae_mcp_doc, 'reach/docs/video-captae.md');
+
+    const biliSub = await dispatch(
+      { channel: 'bilibili', action: 'subtitle', params: { target: 'BV1xx411c7mD' } },
+      { channelsMap, homeDir, findEgoExe: () => null },
+    );
+    assert.equal(biliSub.ok, false);
+    assert.equal(biliSub.error.code, 'NEED_LOCAL_EGO');
+    assert.equal(biliSub.error.details.captae_mcp_doc, 'reach/docs/video-captae.md');
   } finally {
     if (savedNode === undefined) delete process.env.EGO_DELEGATE_NODE;
     else process.env.EGO_DELEGATE_NODE = savedNode;
