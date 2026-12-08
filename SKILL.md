@@ -3,8 +3,9 @@ name: creator-publish
 description: >-
   Unified multi-platform creator research and publishing skill. Part A (reach/cli.mjs):
   strictly read-only research across Web (optional SearXNG + DuckDuckGo + direct/Jina),
-  GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, and
-  Xueqiu using public-first backends or local Ego Lite sessions. Part B (runtime/run.mjs):
+  GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, WeChat Channels (weixin.qq.com/sph/*
+  metadata + local desktop WeChat read-only inspection playbook), Xiaohongshu, X, Zhihu,
+  Douyin, and Xueqiu using public-first backends or local Ego Lite sessions. Part B (runtime/run.mjs):
   draft-first multi-platform publishing with explicit profileId + platform + field values
   or absolute file paths (no content directories, no account roster, no content authoring).
 ---
@@ -47,10 +48,11 @@ node reach/cli.mjs check [channel]
 ### Routing & Search Backends
 
 1. **Optional SearXNG (`web search`)**: Set `SEARXNG_URL` env (e.g. `http://127.0.0.1:8080/search?format=json`) or run `node reach/cli.mjs config set searxng_url <url>` to prioritize a self-hosted SearXNG instance (`SEARXNG_URL=off` disables it), falling back to DuckDuckGo HTML and local Ego.
-2. **Public-first channels**: `web`, `github`, `v2ex`, `youtube`, `bilibili` (`hot`/`read`/`search`), `wechat` (direct article), and `reddit` try zero-browser public endpoints first and work directly on both desktop and headless Linux nodes.
-3. **Local Ego authenticated channels**: `xiaohongshu`, `x`, `zhihu`, `douyin`, `xueqiu`, `bilibili` (`subtitle`/`comments`), and JS-rendered `web`/`wechat` run inside an isolated, short-lived Agent `TaskSpace` under local `ego-browser` and close cleanly in `finally` without touching user tabs.
-4. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a hint to delegate to a desktop node with local Ego Lite (optionally set `EGO_DELEGATE_NODE`). Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
-5. **Profile precedence**: `--profile-id` > `channel_profiles[channel]` > `default_profile` (in `~/.ego-reach/config.json`) > Ego default.
+2. **Public-first channels**: `web`, `github`, `v2ex`, `youtube`, `bilibili` (`hot`/`read`/`search`), `wechat` (direct article), `weixin_channels` (`weixin.qq.com/sph/*` preview metadata & stats), and `reddit` try zero-browser public endpoints first and work directly on both desktop and headless Linux nodes.
+3. **Local Ego authenticated channels**: `xiaohongshu`, `x`, `zhihu`, `douyin`, `xueqiu`, `bilibili` (`subtitle`/`comments`), and JS-rendered `web`/`wechat`/`weixin_channels` run inside an isolated, short-lived Agent `TaskSpace` under local `ego-browser` and close cleanly in `finally` without touching user tabs.
+4. **WeChat Channels (`weixin_channels`) two-stage inspection**: `node reach/cli.mjs read "https://weixin.qq.com/sph/<id>"` extracts structured metadata (author, full caption, date, location, cover/avatar URLs, and 4-way stats: likes/shares/favorites/comments) via the public preview page (falling back to Ego). Because Web preview playback is gated behind a WeChat QR modal (never bypass it), whenever you need to watch the actual video frames/subtitles or inspect the author's full profile feed, follow [`reach/docs/weixin-channels-desktop.md`](reach/docs/weixin-channels-desktop.md) using the user's logged-in desktop WeChat client + `cua-driver` (check `optional_tools.cua_driver` in `doctor`, or delegate from headless nodes to a desktop node).
+5. **Headless node behavior (`NEED_LOCAL_EGO`)**: On a node without local `ego-browser`, calling an Ego-only channel returns structured error code `NEED_LOCAL_EGO` with a hint to delegate to a desktop node with local Ego Lite (optionally set `EGO_DELEGATE_NODE`). Pass `--allow-fallback` or `--via <fallback>` only when you intentionally accept degraded public snippets (`meta.access.degraded: true`, `completeness_verified: false`).
+6. **Profile precedence**: `--profile-id` > `channel_profiles[channel]` > `default_profile` (in `~/.ego-reach/config.json`) > Ego default.
 
 ### Research Safety Rules
 

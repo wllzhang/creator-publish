@@ -43,11 +43,16 @@ test('config and profileId precedence work without hard-blocking any profile', (
 
 test('registry loads all channels and matchUrlToChannel routes URLs accurately', async () => {
   const channels = await loadChannels();
-  assert.ok(channels.size >= 12);
+  assert.ok(channels.size >= 13);
   assert.equal(matchUrlToChannel('https://github.com/org/repo', channels), 'github');
   assert.equal(matchUrlToChannel('https://www.xiaohongshu.com/explore/abc', channels), 'xiaohongshu');
   assert.equal(matchUrlToChannel('https://x.com/user/status/123', channels), 'x');
   assert.equal(matchUrlToChannel('https://mp.weixin.qq.com/s/xyz', channels), 'wechat');
+  assert.equal(matchUrlToChannel('https://weixin.qq.com/sph/AgsPqJ2T1U', channels), 'weixin_channels');
+  assert.equal(
+    matchUrlToChannel('https://channels.weixin.qq.com/finder-preview/pages/sph?id=AgsPqJ2T1U', channels),
+    'weixin_channels',
+  );
   assert.equal(matchUrlToChannel('https://www.zhihu.com/question/123', channels), 'zhihu');
   assert.equal(matchUrlToChannel('https://www.douyin.com/video/123', channels), 'douyin');
   assert.equal(matchUrlToChannel('https://www.bilibili.com/video/BV1xx411c7mD', channels), 'bilibili');
@@ -55,6 +60,8 @@ test('registry loads all channels and matchUrlToChannel routes URLs accurately',
   assert.equal(matchUrlToChannel('https://www.v2ex.com/t/100', channels), 'v2ex');
   assert.equal(matchUrlToChannel('https://www.reddit.com/r/LocalLLaMA/', channels), 'reddit');
   assert.equal(matchUrlToChannel('https://xueqiu.com/S/AAPL', channels), 'xueqiu');
-  // Non-channel public URL routes to web, spoofing does NOT match x
+  // Non-channel public URL routes to web, spoofing does NOT match x or weixin_channels
   assert.equal(matchUrlToChannel('https://x.com.evil.test/status/1', channels), 'web');
+  assert.equal(matchUrlToChannel('https://weixin.qq.com.evil.test/sph/AgsPqJ2T1U', channels), 'web');
+  assert.equal(matchUrlToChannel('https://weixin.qq.com/', channels), 'web');
 });

@@ -143,7 +143,7 @@ test('reach/cli.mjs channels and doctor output valid read-only JSON envelopes', 
   const chJson = JSON.parse(chRes.stdout);
   assert.equal(chJson.ok, true);
   assert.equal(chJson.meta.read_only, true);
-  assert.ok(chJson.items.length >= 12);
+  assert.ok(chJson.items.length >= 13);
 
   const docRes = spawnSync(process.execPath, [path.join(ROOT, 'reach', 'cli.mjs'), 'doctor'], {
     encoding: 'utf8',
@@ -154,7 +154,8 @@ test('reach/cli.mjs channels and doctor output valid read-only JSON envelopes', 
   const docJson = JSON.parse(docRes.stdout);
   assert.equal(docJson.ok, true);
   assert.equal(docJson.meta.read_only, true);
-  assert.equal(docJson.items[0].channels_loaded, 12);
+  assert.equal(docJson.items[0].channels_loaded, 13);
+  assert.ok('cua_driver' in docJson.items[0].optional_tools);
   assert.ok(!('bridge_configured' in docJson.items[0]));
   assert.ok('searxng' in docJson.items[0]);
 });

@@ -5,7 +5,7 @@
 
 Unified multi-platform creator **research** (strictly read-only via `reach/`) and **publishing** (draft-first via `runtime/`) skill for AI agents.
 
-- **Part A (`node reach/cli.mjs`)**: Strictly read-only research across 12 channels (Web with optional self-hosted SearXNG + DuckDuckGo + Jina, GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, Xiaohongshu, X, Zhihu, Douyin, Xueqiu).
+- **Part A (`node reach/cli.mjs`)**: Strictly read-only research across 13 channels (Web with optional self-hosted SearXNG + DuckDuckGo + Jina, GitHub, YouTube, Bilibili, V2EX, Reddit, WeChat, WeChat Channels, Xiaohongshu, X, Zhihu, Douyin, Xueqiu), plus a desktop WeChat + `cua-driver` read-only inspection guide ([`reach/docs/weixin-channels-desktop.md`](reach/docs/weixin-channels-desktop.md)) for WeChat Channels video playback and profile browsing.
 - **Part B (`node runtime/run.mjs`)**: Draft-first multi-platform publishing. Pass `profileId` + `platform` + explicit field values or absolute file paths. No content directories, no account roster, no content authoring.
 
 ## Install

@@ -208,6 +208,7 @@ export async function main(argv = process.argv.slice(2)) {
     const searxng = await checkSearxngHealth({ configUrl: cfg.searxng_url, timeoutMs: 3000 });
     const ghPath = cmdExists('gh');
     const ytdlpPath = cmdExists('yt-dlp');
+    const cuaDriverPath = cmdExists('cua-driver');
     const activeCooldowns = {};
     for (const chName of channelsMap.keys()) {
       const cd = getCooldown(chName, cfg.rate_limit_cooldown_sec);
@@ -227,6 +228,7 @@ export async function main(argv = process.argv.slice(2)) {
       optional_tools: {
         gh: Boolean(ghPath),
         yt_dlp: Boolean(ytdlpPath),
+        cua_driver: Boolean(cuaDriverPath),
       },
       channels_loaded: channelsMap.size,
       active_cooldowns: activeCooldowns,
