@@ -483,96 +483,157 @@ try {
   // 7. 上传封面（若提供）
   if (cfg.cover) {
     try {
-      const coverNeeded = await page.evaluate(() => {
-        const c = document.querySelector(".publish-short-config-cover-container");
-        return !c || c.querySelector("img") === null;
-      });
+      const hasCoverPreview = () =>
+        page.evaluate(() => {
+          const img = document.querySelector(".publish-short-config-cover-container img");
+          return Boolean(img && img.getAttribute("src"));
+        });
+
+      const coverNeeded = !(await hasCoverPreview());
 
       if (coverNeeded) {
         await beforeClick("打开封面上传");
         await page.evaluate(() => {
-          const target = document.querySelector(".publish-short-config-book-cover-content-desc") ||
-                         document.querySelector(".publish-short-config-cover-container");
-          if (target) {
-            const opts = { bubbles: true, cancelable: true, view: window };
-            target.dispatchEvent(new MouseEvent('mousedown', opts));
-            target.dispatchEvent(new MouseEvent('mouseup', opts));
-            target.dispatchEvent(new MouseEvent('click', opts));
-          }
+          const target =
+            document.querySelector(".publish-short-config-book-cover-content-desc") ||
+            document.querySelector(".publish-short-config-cover-container");
+          if (target) target.click();
         });
         await humanPause("mid", "封面抽屉打开");
 
         // 点击本地上传 tab
         await beforeClick("切到本地上传");
         await page.evaluate(() => {
-          const tabs = [...document.querySelectorAll(".byte-drawer-wrapper *")].filter(el => el.innerText && el.innerText.trim() === "本地上传");
-          if (tabs.length) {
-            const opts = { bubbles: true, cancelable: true, view: window };
-            tabs[0].dispatchEvent(new MouseEvent('mousedown', opts));
-            tabs[0].dispatchEvent(new MouseEvent('mouseup', opts));
-            tabs[0].dispatchEvent(new MouseEvent('click', opts));
-          }
+          const tabs = [
+            ...document.querySelectorAll(".byte-drawer-wrapper *, .arco-drawer-wrapper *, [role='dialog'] *"),
+          ].filter((el) => el.innerText && el.innerText.trim() === "本地上传");
+          if (tabs.length) tabs[0].click();
         });
         await humanPause("short", "本地上传 tab");
 
-        // 选择本地封面文件
+        // 等待并选择本地封面文件
+        let inputReady = false;
+        for (let i = 0; i < 8; i++) {
+          inputReady = await page.evaluate(() =>
+            Boolean(
+              document.querySelector(
+                '.byte-drawer-wrapper input[type="file"], .arco-drawer-wrapper input[type="file"], [role="dialog"] input[type="file"]',
+              ),
+            ),
+          );
+          if (inputReady) break;
+          await sleep(500);
+        }
+        if (!inputReady) {
+          throw new Error("未检测到封面本地上传文件输入框");
+        }
+
         await humanPause("short", "选文件前犹豫");
-        await page.setInputFiles('.byte-drawer-wrapper input[type="file"]', [cfg.cover]);
+        const fileSel = await page.evaluate(() => {
+          if (document.querySelector('.byte-drawer-wrapper input[type="file"]')) return '.byte-drawer-wrapper input[type="file"]';
+          if (document.querySelector('.arco-drawer-wrapper input[type="file"]')) return '.arco-drawer-wrapper input[type="file"]';
+          return '[role="dialog"] input[type="file"]';
+        });
+        await page.setInputFiles(fileSel, [cfg.cover]);
         step("已选择封面文件: " + cfg.cover);
-        await humanPause("long", "等待封面预览");
+        await humanPause("short", "等待裁剪/确认上传按钮出现");
 
-        // 点击确认上传
-        await beforeClick("确认上传封面");
+        // 轮询等待「确认上传」按钮出现并点击（兼容按钮晚渲染）
+        let confirmUploadClicked = false;
+        for (let i = 0; i < 16; i++) {
+          confirmUploadClicked = await page.evaluate(() => {
+            const btns = [
+              ...document.querySelectorAll(
+                ".byte-drawer-wrapper button, .arco-drawer-wrapper button, .arco-modal button, .byte-modal button, [role='dialog'] button",
+              ),
+            ];
+            const b = btns.find(
+              (btn) =>
+                btn.innerText &&
+                btn.innerText.trim() === "确认上传" &&
+                !btn.disabled &&
+                !String(btn.className || "").includes("disabled"),
+            );
+            if (b) {
+              b.click();
+              return true;
+            }
+            return false;
+          });
+          if (confirmUploadClicked) break;
+          await sleep(500);
+        }
+        if (confirmUploadClicked) {
+          step("已点击封面「确认上传」，等待上传完成");
+        }
+
+        // 等待「确定」按钮变为可点击态（或预览图直接挂载），最多 20s
+        let confirmDoneClicked = false;
+        for (let i = 0; i < 40; i++) {
+          if (await hasCoverPreview()) break;
+          confirmDoneClicked = await page.evaluate(() => {
+            const btns = [
+              ...document.querySelectorAll(
+                ".byte-drawer-wrapper button, .arco-drawer-wrapper button, .arco-modal button, .byte-modal button, [role='dialog'] button",
+              ),
+            ];
+            const b = btns.find(
+              (btn) =>
+                btn.innerText &&
+                btn.innerText.trim() === "确定" &&
+                !btn.disabled &&
+                btn.getAttribute("aria-disabled") !== "true" &&
+                !String(btn.className || "").includes("disabled"),
+            );
+            if (b) {
+              b.click();
+              return true;
+            }
+            const fin = document.querySelector(".make-cover-deal-btns-finish");
+            if (fin && !fin.disabled) {
+              fin.click();
+              return true;
+            }
+            return false;
+          });
+          if (confirmDoneClicked) break;
+          await sleep(500);
+        }
+        if (confirmDoneClicked) {
+          await humanPause("mid", "等待封面预览图挂载");
+        }
+
+        // 轮询等待封面预览真正落入编辑页容器（最多 8s）
+        let coverMounted = false;
+        for (let i = 0; i < 16; i++) {
+          coverMounted = await hasCoverPreview();
+          if (coverMounted) break;
+          await sleep(500);
+        }
+
+        if (coverMounted) {
+          result.cover_attached = true;
+          step("封面上传已确认生效");
+        } else {
+          result.cover_attached = false;
+          warn("封面上传流程结束但未检测到封面预览图挂载，平台将回退默认封面");
+        }
+
+        // 仅当抽屉/弹窗仍未关闭时收起，避免误关已生效上传
         await page.evaluate(() => {
-          const btns = [...document.querySelectorAll(".byte-drawer-wrapper button")];
-          const b = btns.find(btn => btn.innerText && btn.innerText.trim() === "确认上传");
-          if (b) {
-            const opts = { bubbles: true, cancelable: true, view: window };
-            b.dispatchEvent(new MouseEvent('mousedown', opts));
-            b.dispatchEvent(new MouseEvent('mouseup', opts));
-            b.dispatchEvent(new MouseEvent('click', opts));
+          const close = document.querySelector(".byte-drawer-close-icon, .arco-drawer-close-btn");
+          if (close) {
+            const r = close.getBoundingClientRect();
+            if (r.width > 0 && r.height > 0) close.click();
           }
         });
-        await humanPause("long", "确认上传后");
-
-        // 点击确定
-        await beforeClick("封面确定");
-        await page.evaluate(() => {
-          const btns = [...document.querySelectorAll(".byte-drawer-wrapper button")];
-          const b = btns.find(btn => btn.innerText && btn.innerText.trim() === "确定" && !btn.disabled);
-          if (b) {
-            const opts = { bubbles: true, cancelable: true, view: window };
-            b.dispatchEvent(new MouseEvent('mousedown', opts));
-            b.dispatchEvent(new MouseEvent('mouseup', opts));
-            b.dispatchEvent(new MouseEvent('click', opts));
-          }
-        });
-        await humanPause("mid", "封面确定后");
-
-        // 点击完成制作
-        await beforeClick("完成封面制作");
-        await page.evaluate(() => {
-          const b = document.querySelector(".make-cover-deal-btns-finish");
-          if (b) {
-            const opts = { bubbles: true, cancelable: true, view: window };
-            b.dispatchEvent(new MouseEvent('mousedown', opts));
-            b.dispatchEvent(new MouseEvent('mouseup', opts));
-            b.dispatchEvent(new MouseEvent('click', opts));
-          }
-        });
-        step("封面上传流程已执行完毕");
-        await humanPause("long", "封面制作完成");
-
-        // 确保抽屉关闭
-        await page.evaluate(() => {
-          const close = document.querySelector(".byte-drawer-close-icon");
-          if (close) close.click();
-        });
-        await humanPause("short", "关闭封面抽屉");
+        await humanPause("short", "封面环节结束");
       } else {
+        result.cover_attached = true;
         step("封面已存在，无需重复上传");
       }
     } catch (e) {
+      result.cover_attached = false;
       warn("封面上传步骤提示：" + String(e.message || e).slice(0, 120));
     }
   }
