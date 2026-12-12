@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { declareDouyinAiGenerated } from '../runtime/lib/ai_declare.mjs';
+import { declareDouyinAiGenerated, declareChannelsAiGenerated } from '../runtime/lib/ai_declare.mjs';
 
 test('ai_declare: declareDouyinAiGenerated waits for closing cover modal, retries open once, clicks left radio region, and verifies echo', async () => {
   let coverModalTicks = 2;
@@ -112,4 +112,174 @@ test('ai_declare: declareDouyinAiGenerated returns structured failure when modal
   const res = await declareDouyinAiGenerated(mockPage, { human: mockHuman, maxAttempts: 2 });
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'modal not opened');
+});
+
+test('ai_declare: declareChannelsAiGenerated nudges headroom before opening and direct-clicks visible lower-viewport option without DOM fallback', async () => {
+  let scrollY = 0;
+  let dropdownOpen = false;
+  let declared = false;
+  const wheelCalls = [];
+  const clickedBoxes = [];
+  const scrollClickSteps = [];
+  let fallbackCalls = 0;
+
+  const mockPage = {
+    async evaluate(_fn, { src } = {}) {
+      if (!src) return null;
+      if (src.includes('findContainerBox')) {
+        const y = 740 - scrollY;
+        return {
+          root: 'wujie-shadow',
+          already: declared,
+          text: declared ? '含AI生成内容' : '请选择视频标注',
+          x: 420,
+          y,
+          width: 240,
+          height: 36,
+          vw: 1440,
+          vh: 900,
+          containerBox: { x: 200, y: 0, width: 1200, height: 900 },
+        };
+      }
+      if (src.includes('menuScrollBox')) {
+        if (!dropdownOpen) return null;
+        // Option sits at y=685 when trigger is around y=640: visible inside 900px viewport,
+        // yet below scroll_target_zone upper bound (0.68 * 900 = 612px).
+        return {
+          x: 420,
+          y: 785 - scrollY,
+          width: 240,
+          height: 36,
+          vw: 1440,
+          vh: 900,
+          menuScrollBox: null,
+        };
+      }
+      if (src.includes('@fingerprint-fallback')) {
+        fallbackCalls++;
+        return true;
+      }
+      if (src.includes("root.querySelector('.post-with-mark-tag .select-display')")) {
+        return declared ? '含AI生成内容' : '请选择视频标注';
+      }
+      return null;
+    },
+  };
+
+  const mockHuman = {
+    async pause() {},
+    async scrollToBox(getBox) {
+      return await getBox();
+    },
+    async smoothWheel(deltaY, opts) {
+      wheelCalls.push({ deltaY, opts });
+      if (dropdownOpen) {
+        // Simulates real WeChat Channels popup dismissal on outer scroll
+        dropdownOpen = false;
+      }
+      scrollY += deltaY;
+    },
+    async clickBox(box) {
+      clickedBoxes.push(box);
+      if (Math.abs(box.y - (740 - scrollY)) <= 5) {
+        dropdownOpen = true;
+      } else if (Math.abs(box.y - (785 - scrollY)) <= 5) {
+        declared = true;
+        dropdownOpen = false;
+      }
+    },
+    async clickWithScroll(getBox, { step, fallbackFn } = {}) {
+      scrollClickSteps.push(step);
+      if (fallbackFn) await fallbackFn();
+      return { ok: false };
+    },
+  };
+
+  const res = await declareChannelsAiGenerated(mockPage, { human: mockHuman });
+  assert.equal(res.ok, true);
+  assert.equal(res.attempts, 1);
+  assert.equal(res.text, '含AI生成内容');
+  assert.equal(wheelCalls.length, 1, 'should nudge headroom exactly once BEFORE opening dropdown');
+  assert.equal(wheelCalls[0].deltaY, 100);
+  assert.deepEqual(scrollClickSteps, [], 'should not invoke clickWithScroll on visible option');
+  assert.equal(fallbackCalls, 0, 'must not trigger FALLBACK_DOM_CLICK');
+  assert.equal(clickedBoxes.length, 2, 'should natively click trigger then visible option');
+  assert.ok(clickedBoxes[1].y > 612 && clickedBoxes[1].y < 896, 'option clicked directly inside lower viewport');
+});
+
+test('ai_declare: declareChannelsAiGenerated retries native open before DOM fallback when attempt 1 misses popup', async () => {
+  let openClicks = 0;
+  let dropdownOpen = false;
+  let declared = false;
+  let fallbackCalls = 0;
+  const scrollClickSteps = [];
+
+  const mockPage = {
+    async evaluate(_fn, { src } = {}) {
+      if (!src) return null;
+      if (src.includes('findContainerBox')) {
+        return {
+          root: 'wujie-shadow',
+          already: declared,
+          text: declared ? '含AI生成内容' : '请选择视频标注',
+          x: 420,
+          y: 480,
+          width: 240,
+          height: 36,
+          vw: 1440,
+          vh: 900,
+          containerBox: null,
+        };
+      }
+      if (src.includes('menuScrollBox')) {
+        if (!dropdownOpen) return null;
+        return {
+          x: 420,
+          y: 525,
+          width: 240,
+          height: 36,
+          vw: 1440,
+          vh: 900,
+          menuScrollBox: null,
+        };
+      }
+      if (src.includes('@fingerprint-fallback')) {
+        fallbackCalls++;
+        return true;
+      }
+      if (src.includes("root.querySelector('.post-with-mark-tag .select-display')")) {
+        return declared ? '含AI生成内容' : '请选择视频标注';
+      }
+      return null;
+    },
+  };
+
+  const mockHuman = {
+    async pause() {},
+    async scrollToBox(getBox) {
+      return await getBox();
+    },
+    async smoothWheel() {},
+    async clickBox(box) {
+      if (Math.abs(box.y - 480) <= 5) {
+        openClicks++;
+        if (openClicks >= 2) dropdownOpen = true;
+      } else if (Math.abs(box.y - 525) <= 5) {
+        declared = true;
+        dropdownOpen = false;
+      }
+    },
+    async clickWithScroll(getBox, { step, fallbackFn } = {}) {
+      scrollClickSteps.push(step);
+      if (fallbackFn) await fallbackFn();
+      return { ok: false };
+    },
+  };
+
+  const res = await declareChannelsAiGenerated(mockPage, { human: mockHuman, maxAttempts: 2 });
+  assert.equal(res.ok, true);
+  assert.equal(res.attempts, 2);
+  assert.equal(openClicks, 2, 'should retry opening dropdown natively on attempt 2');
+  assert.deepEqual(scrollClickSteps, [], 'should not trigger clickWithScroll or DOM fallback');
+  assert.equal(fallbackCalls, 0, 'must not call fallbackFn when native retry succeeds');
 });

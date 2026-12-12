@@ -326,11 +326,58 @@ export async function declareXhsAiGenerated(page, { human = null } = {}) {
 /**
  * 微信视频号：在「视频标注」中选择「含AI生成内容」（支持 document / iframe / wujie-app shadowRoot）。
  */
-export async function declareChannelsAiGenerated(page, { human = null } = {}) {
+export async function declareChannelsAiGenerated(page, { human = null, maxAttempts = 2 } = {}) {
   const h = sessionFor(page, 'wxch', human);
 
   const readTrigger = () =>
     evalAllRoots(page, (roots) => {
+      const findContainerBox = (el, root, offsetX, offsetY) => {
+        for (let cur = el?.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) {
+          try {
+            const st = getComputedStyle(cur);
+            if (!/(auto|scroll)/.test(st.overflowY)) continue;
+            const overflow = cur.scrollHeight - cur.clientHeight;
+            if (overflow < 40 || cur.clientHeight < 180) continue;
+            const cr = cur.getBoundingClientRect();
+            if (cr.width > 0 && cr.height > 0) {
+              return {
+                x: cr.left + (offsetX || 0),
+                y: cr.top + (offsetY || 0),
+                width: cr.width,
+                height: cr.height,
+              };
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        let best = null;
+        let bestScore = 0;
+        for (const cand of Array.from(root.querySelectorAll('div, main, section, article'))) {
+          try {
+            const st = getComputedStyle(cand);
+            if (!/(auto|scroll)/.test(st.overflowY)) continue;
+            const overflow = cand.scrollHeight - cand.clientHeight;
+            if (overflow < 40 || cand.clientHeight < 180) continue;
+            const cr = cand.getBoundingClientRect();
+            if (cr.width < 220 || cr.height < 180) continue;
+            const score = cr.width * cr.height + overflow * 20;
+            if (score > bestScore) {
+              bestScore = score;
+              best = {
+                x: cr.left + (offsetX || 0),
+                y: cr.top + (offsetY || 0),
+                width: cr.width,
+                height: cr.height,
+              };
+            }
+          } catch {
+            /* ignore */
+          }
+        }
+        return best;
+      };
+
       for (const { name, root, offsetX, offsetY } of roots) {
         const row =
           root.querySelector('.post-with-mark-tag') ||
@@ -348,11 +395,116 @@ export async function declareChannelsAiGenerated(page, { human = null } = {}) {
             y: r.top + (offsetY || 0),
             width: r.width,
             height: r.height,
+            vw: window.innerWidth || 1280,
+            vh: window.innerHeight || 800,
+            containerBox: findContainerBox(disp, root, offsetX, offsetY),
           };
         }
       }
       return null;
     });
+
+  const getOptionBox = () =>
+    evalAllRoots(page, (roots) => {
+      for (const { root, offsetX, offsetY } of roots) {
+        const opts = Array.from(
+          root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'),
+        );
+        const hit = opts.find((el) => {
+          const main = el.querySelector('.option-main') || el;
+          return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
+        });
+        if (!hit) continue;
+        try {
+          const st = getComputedStyle(hit);
+          if (st.display === 'none' || st.visibility === 'hidden') continue;
+          const menu = hit.closest?.('.mark-tag-options') || null;
+          let menuScrollBox = null;
+          if (menu) {
+            const mst = getComputedStyle(menu);
+            if (mst.display === 'none' || mst.visibility === 'hidden') continue;
+            const mr = menu.getBoundingClientRect();
+            if (/(auto|scroll)/.test(mst.overflowY) && menu.scrollHeight - menu.clientHeight > 8 && mr.width > 0 && mr.height > 0) {
+              menuScrollBox = {
+                x: mr.left + (offsetX || 0),
+                y: mr.top + (offsetY || 0),
+                width: mr.width,
+                height: mr.height,
+              };
+            }
+          }
+          const r = hit.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            return {
+              x: r.left + (offsetX || 0),
+              y: r.top + (offsetY || 0),
+              width: r.width,
+              height: r.height,
+              vw: window.innerWidth || 1280,
+              vh: window.innerHeight || 800,
+              menuScrollBox,
+            };
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+      return null;
+    });
+
+  const readEcho = () =>
+    evalAllRoots(page, (roots) => {
+      for (const { root } of roots) {
+        const disp = root.querySelector('.post-with-mark-tag .select-display');
+        if (disp) return (disp.innerText || '').replace(/\s+/g, ' ').trim();
+      }
+      return '';
+    });
+
+  const openFallbackFn = () =>
+    evalAllRoots(page, (roots) => {
+      for (const { root } of roots) {
+        const disp = root.querySelector('.post-with-mark-tag .select-display');
+        if (disp) {
+          disp.click(); // @fingerprint-fallback: wujie shadowRoot unreachable fallback
+          return true;
+        }
+      }
+      return false;
+    });
+
+  const pickFallbackFn = () =>
+    evalAllRoots(page, (roots) => {
+      for (const { root } of roots) {
+        const opts = Array.from(
+          root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'),
+        );
+        const hit = opts.find((el) => {
+          const main = el.querySelector('.option-main') || el;
+          return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
+        });
+        if (hit) {
+          hit.click(); // @fingerprint-fallback: wujie shadowRoot unreachable fallback
+          return true;
+        }
+      }
+      return false;
+    });
+
+  const toClippedVisibleBox = (box) => {
+    if (!box || box.width <= 0 || box.height <= 0) return null;
+    const vw = box.vw || 1440;
+    const vh = box.vh || 900;
+    const visLeft = Math.max(4, box.x);
+    const visRight = Math.min(vw - 4, box.x + box.width);
+    const visTop = Math.max(4, box.y);
+    const visBottom = Math.min(vh - 4, box.y + box.height);
+    const visW = visRight - visLeft;
+    const visH = visBottom - visTop;
+    const minW = Math.min(18, box.width * 0.55);
+    const minH = Math.min(14, box.height * 0.55);
+    return visW >= minW && visH >= minH ? { x: visLeft, y: visTop, width: visW, height: visH } : null;
+  };
 
   const initial = await readTrigger();
   if (!initial) {
@@ -364,81 +516,100 @@ export async function declareChannelsAiGenerated(page, { human = null } = {}) {
     return { ok: true, already: true, text: initial.text };
   }
 
-  await h.clickWithScroll(readTrigger, {
-    kind: 'button',
-    step: 'wxch_open_ai_mark',
-    fallbackFn: () =>
-      evalAllRoots(page, (roots) => {
-        for (const { root } of roots) {
-          const disp = root.querySelector('.post-with-mark-tag .select-display');
-          if (disp) {
-            disp.click(); // @fingerprint-fallback: wujie shadowRoot unreachable fallback
-            return true;
-          }
-        }
-        return false;
-      }),
-  });
-  await h.pause(700, 1100, '展开视频标注');
+  const attempts = Math.max(1, Number(maxAttempts) || 2);
+  let lastReason = 'option not found';
+  let lastText = '';
 
-  const getOptionBox = () =>
-    evalAllRoots(page, (roots) => {
-      for (const { root, offsetX, offsetY } of roots) {
-        const opts = Array.from(root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'));
-        const hit = opts.find((el) => {
-          const main = el.querySelector('.option-main') || el;
-          return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
-        });
-        if (hit) {
-          const r = hit.getBoundingClientRect();
-          if (r.width > 0 && r.height > 0) {
-            return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
-          }
-        }
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    if (attempt > 1) {
+      const cur = await readTrigger();
+      if (cur?.already) {
+        console.log('WXCH_AI_DECLARED', cur.text);
+        return { ok: true, already: true, text: cur.text, attempts: attempt };
       }
-      return null;
-    });
-
-  const picked = await h.clickWithScroll(getOptionBox, {
-    kind: 'button',
-    step: 'wxch_pick_ai_option',
-    fallbackFn: () =>
-      evalAllRoots(page, (roots) => {
-        for (const { root } of roots) {
-          const opts = Array.from(root.querySelectorAll('.post-with-mark-tag .mark-tag-option, .mark-tag-options .mark-tag-option'));
-          const hit = opts.find((el) => {
-            const main = el.querySelector('.option-main') || el;
-            return (main.innerText || '').replace(/\s+/g, '').trim() === '含AI生成内容';
-          });
-          if (hit) {
-            hit.click(); // @fingerprint-fallback: wujie shadowRoot unreachable fallback
-            return true;
-          }
-        }
-        return false;
-      }),
-  });
-
-  if (!picked.ok) {
-    console.warn('[wxch] 未找到「含AI生成内容」视频标注项');
-    return { ok: false, reason: 'option not found' };
-  }
-  await h.pause(600, 1000, '选择视频标注后');
-
-  const afterText = await evalAllRoots(page, (roots) => {
-    for (const { root } of roots) {
-      const disp = root.querySelector('.post-with-mark-tag .select-display');
-      if (disp) return (disp.innerText || '').replace(/\s+/g, ' ').trim();
+      await h.pause(500, 850, `重试打开视频标注(${attempt}/${attempts})`);
     }
-    return '';
-  });
-  const ok = /含AI生成内容/.test(afterText);
-  if (ok) {
-    console.log('WXCH_AI_DECLARED', afterText);
-    return { ok: true, text: afterText };
+
+    let trig = typeof h.scrollToBox === 'function' ? await h.scrollToBox(readTrigger) : await readTrigger();
+    if (
+      trig &&
+      typeof h.smoothWheel === 'function' &&
+      trig.y + trig.height + 190 > (trig.vh || 900) - 12 &&
+      trig.y > 220
+    ) {
+      const headroomDelta = Math.min(240, Math.max(100, Math.round(trig.y + trig.height + 200 - (trig.vh || 900))));
+      await h.smoothWheel(headroomDelta, { targetBox: trig.containerBox || null });
+      await h.pause(220, 380);
+      trig = await readTrigger();
+    }
+
+    const clippedTrig = toClippedVisibleBox(trig);
+    if (typeof h.scrollToBox === 'function' && typeof h.clickBox === 'function' && clippedTrig) {
+      await h.clickBox(clippedTrig, { kind: 'button' });
+    } else {
+      await h.clickWithScroll(readTrigger, {
+        kind: 'button',
+        step: 'wxch_open_ai_mark',
+        ...(attempt === attempts ? { fallbackFn: openFallbackFn } : {}),
+      });
+    }
+
+    await h.pause(550, 900, '展开视频标注');
+
+    let optBox = await getOptionBox();
+    for (let p = 0; p < 5 && !optBox; p++) {
+      await h.pause(200, 320);
+      optBox = await getOptionBox();
+    }
+
+    let picked = { ok: false };
+    const clippedOpt = toClippedVisibleBox(optBox);
+    if (clippedOpt && typeof h.clickBox === 'function') {
+      await h.clickBox(clippedOpt, { kind: 'button' });
+      picked = { ok: true, via: 'human_mouse', box: clippedOpt };
+    } else if (optBox?.menuScrollBox) {
+      picked = await h.clickWithScroll(getOptionBox, {
+        kind: 'button',
+        step: 'wxch_pick_ai_option',
+        scrollContainerBox: optBox.menuScrollBox,
+        ...(attempt === attempts ? { fallbackFn: pickFallbackFn } : {}),
+      });
+    } else if (attempt < attempts) {
+      lastReason = 'option not found';
+      continue;
+    } else {
+      picked = await h.clickWithScroll(getOptionBox, {
+        kind: 'button',
+        step: 'wxch_pick_ai_option',
+        fallbackFn: pickFallbackFn,
+      });
+    }
+
+    if (!picked.ok) {
+      lastReason = 'option not found';
+      if (attempt < attempts) continue;
+      console.warn('[wxch] 未找到「含AI生成内容」视频标注项');
+      return { ok: false, reason: 'option not found' };
+    }
+
+    let afterText = '';
+    for (let i = 0; i < 4; i++) {
+      await h.pause(450, 750, i === 0 ? '选择视频标注后' : '');
+      afterText = await readEcho();
+      if (/含AI生成内容/.test(afterText)) {
+        console.log('WXCH_AI_DECLARED', afterText);
+        return { ok: true, text: afterText, attempts: attempt };
+      }
+    }
+
+    lastReason = 'echo not confirmed';
+    lastText = afterText;
+    console.warn(`[wxch] 视频标注回显未确认 (attempt=${attempt}/${attempts}):`, afterText);
   }
-  console.warn('[wxch] 视频标注回显未确认:', afterText);
-  return { ok: false, text: afterText };
+
+  return lastReason === 'option not found'
+    ? { ok: false, reason: 'option not found' }
+    : { ok: false, reason: lastReason, text: lastText };
 }
 
 /**
