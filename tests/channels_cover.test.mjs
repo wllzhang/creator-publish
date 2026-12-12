@@ -4,6 +4,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import {
+  CHANNELS_COVER_CONFIRM_LABEL_RE,
   CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS,
   CHANNELS_COVER_UPLOAD_LABEL_RE,
   dismissChannelsCoverDialog,
@@ -237,6 +238,7 @@ test('channels_cover: orderRootsPreferApp prioritizes wujie roots while preservi
     assert.ok(src.includes(sel), `serialized inspectChannelsCoverDialogInRoots missing selector: ${sel}`);
   }
   assert.ok(src.includes(CHANNELS_COVER_UPLOAD_LABEL_RE.source), 'serialized upload label regex drifted');
+  assert.ok(src.includes(CHANNELS_COVER_CONFIRM_LABEL_RE.source), 'serialized confirm label regex drifted');
 });
 
 test('channels_cover: inspectChannelsCoverCardInRoots matches 4:3 cards across selectors, ignores inner *-tips children, excludes dual-card wrapper, and detects hover-hidden .edit-btn', () => {
@@ -1470,6 +1472,163 @@ test('channels_cover: gracefully skips horizontal 4:3 slot when vertical video m
   assert.equal(res.ok, true);
   assert.equal(res.skipped, true);
   assert.equal(res.reason, 'merged_vertical_share_card');
+  assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks.length, 0);
+});
+
+test('channels_cover: detects WeUI <a>/.weui-desktop-btn confirm buttons, respects loading/zIndex priority, and completes 2-step cropper -> outer confirm', async () => {
+  // 1) WeUI <a class="weui-desktop-btn weui-desktop-btn_primary">确认</a> inside stacked cropper (higher z-index) over outer dialog
+  const outerConfirm = createMockElement({
+    tagName: 'A',
+    className: 'weui-desktop-btn weui-desktop-btn_primary',
+    innerText: '完成',
+    rect: { left: 760, top: 560, width: 88, height: 34 },
+  });
+  const outerDialog = createMockElement({
+    tagName: 'DIV',
+    className: 'weui-desktop-dialog',
+    rect: { left: 260, top: 120, width: 640, height: 480 },
+    style: { position: 'fixed', zIndex: '1000' },
+    children: [
+      createMockElement({ tagName: 'DIV', innerText: '编辑封面 4:3', rect: { left: 280, top: 130, width: 200, height: 28 } }),
+      createMockElement({
+        tagName: 'DIV',
+        className: 'weui-desktop-dialog__ft',
+        rect: { left: 280, top: 550, width: 580, height: 44 },
+        children: [outerConfirm],
+      }),
+    ],
+  });
+  const cropLoadingBtn = createMockElement({
+    tagName: 'A',
+    className: 'weui-desktop-btn weui-desktop-btn_primary is-loading',
+    innerText: '确认',
+    rect: { left: 680, top: 500, width: 88, height: 34 },
+  });
+  const cropSubDialog = createMockElement({
+    tagName: 'DIV',
+    className: 'weui-desktop-dialog',
+    rect: { left: 320, top: 160, width: 520, height: 380 },
+    style: { position: 'fixed', zIndex: '2000' },
+    children: [
+      createMockElement({ tagName: 'DIV', innerText: '裁剪封面', rect: { left: 340, top: 170, width: 160, height: 26 } }),
+      createMockElement({
+        tagName: 'DIV',
+        className: 'weui-desktop-dialog__ft',
+        rect: { left: 340, top: 492, width: 460, height: 42 },
+        children: [cropLoadingBtn],
+      }),
+    ],
+  });
+
+  // When inner cropper's confirm is enabled (not loading), higher zIndex wins over outer dialog's 完成
+  cropLoadingBtn.className = 'weui-desktop-btn weui-desktop-btn_primary';
+  const stackedState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [{ name: 'wujie-shadow', root: createMockRoot([outerDialog, cropSubDialog]), offsetX: 0, offsetY: 0 }],
+    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
+  );
+  assert.equal(stackedState.open, true);
+  assert.equal(stackedState.confirmButton?.text, '确认');
+  assert.equal(stackedState.confirmButton?.x, 680);
+  assert.equal(stackedState.confirmButton?.disabled, false);
+
+  // Loading button is treated as disabled so single-dialog inspection waits instead of clicking prematurely
+  cropLoadingBtn.className = 'weui-desktop-btn weui-desktop-btn_primary loading';
+  const loadingOnlyState = runSerializedRootCallback(
+    inspectChannelsCoverDialogInRoots,
+    [{ name: 'wujie-shadow', root: createMockRoot([cropSubDialog]), offsetX: 0, offsetY: 0 }],
+    { fileInputSelectors: CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS },
+  );
+  assert.equal(loadingOnlyState.confirmButton?.disabled, true);
+
+  // 2) Two-step confirm flow: step 1 clicks cropper 下一步/确认, step 2 clicks outer 完成 and closes dialog
+  let stage = 'closed'; // closed -> cropper -> outer -> closed
+  const confirmSteps = [];
+  const telemetry = createTelemetryReporter({ platform: 'weixin_channels', mode: 'ready' });
+  const evalRoots = async (_page, fn) => {
+    if (fn === inspectChannelsCoverCardInRoots) {
+      return {
+        found: true,
+        root: 'wujie-shadow',
+        cardBox: { x: 100, y: 200, width: 100, height: 150 },
+        previewBox: { x: 100, y: 200, width: 90, height: 120 },
+        editBox: { x: 110, y: 240, width: 64, height: 24 },
+        hasHiddenEditBtn: false,
+        generating: false,
+      };
+    }
+    if (stage === 'closed') {
+      return { open: false, root: null, uploadButton: null, fileInput: null, confirmButton: null, closeButton: null, scopeCount: 0 };
+    }
+    if (stage === 'cropper') {
+      return {
+        open: true,
+        root: 'wujie-shadow',
+        uploadButton: { x: 400, y: 260, width: 100, height: 34, text: '上传封面', root: 'wujie-shadow' },
+        fileInput: null,
+        confirmButton: { x: 680, y: 500, width: 88, height: 34, text: '下一步', disabled: false, root: 'wujie-shadow' },
+        closeButton: null,
+        scopeCount: 2,
+      };
+    }
+    return {
+      open: true,
+      root: 'wujie-shadow',
+      uploadButton: null,
+      fileInput: null,
+      confirmButton: { x: 760, y: 560, width: 88, height: 34, text: '完成', disabled: false, root: 'wujie-shadow' },
+      closeButton: null,
+      scopeCount: 1,
+    };
+  };
+
+  const res = await uploadSingleChannelsCoverSlot(
+    {
+      async waitForFileChooser() {
+        return { async setFiles() {} };
+      },
+    },
+    {
+      state: { viewport: { width: 1440, height: 900 } },
+      async pause() {},
+      async scrollToBox(fn) {
+        return fn();
+      },
+      async moveTo() {},
+      async clickBox(box) {
+        if (box.x === 110) stage = 'cropper';
+      },
+      async clickWithScroll(getBox, opts) {
+        const b = await getBox();
+        if (!b) return { ok: false };
+        confirmSteps.push(`${opts?.step}:${b.text}`);
+        if (b.text === '下一步') stage = 'outer';
+        else if (b.text === '完成') stage = 'closed';
+        return { ok: true, box: b };
+      },
+      async pressKey() {},
+    },
+    {
+      slotKind: 'vertical',
+      filePath: '/tmp/cover_3x4.png',
+      telemetry,
+      evalRoots,
+      cardWaitTicks: 1,
+      cardWaitPauseMs: [1, 2],
+      hoverPauseMs: [1, 2],
+      dialogWaitTicks: 2,
+      dialogPollPauseMs: [1, 2],
+      previewPauseMs: [1, 2],
+      confirmWaitTicks: 2,
+      confirmWaitPauseMs: [1, 2],
+      confirmSettlePauseMs: [1, 2],
+      closeMaxTicks: 4,
+      closePollPauseMs: [1, 2],
+      confirmClosePauseMs: [1, 2],
+    },
+  );
+  assert.equal(res.ok, true);
+  assert.deepEqual(confirmSteps, ['wxch_cover_confirm_vertical:下一步', 'wxch_cover_confirm_step2_vertical:完成']);
   assert.equal(telemetry.buildReport({ status: 'ready_reopened' }).behavioralFallbacks.length, 0);
 });
 

@@ -12,7 +12,7 @@
 import { evalAllRoots } from './ego_dom.mjs';
 
 export const CHANNELS_COVER_UPLOAD_LABEL_RE = /^(上传封面|更换封面|重新上传|本地上传|上传图片)$/;
-export const CHANNELS_COVER_CONFIRM_LABEL_RE = /^(确认|确定|完成)$/;
+export const CHANNELS_COVER_CONFIRM_LABEL_RE = /^(确认|确定|完成|保存|下一步)$/;
 
 export const CHANNELS_COVER_DIALOG_FILE_INPUT_SELECTORS = [
   '.crop-area input[type="file"][accept*="image"]',
@@ -421,7 +421,7 @@ export function inspectChannelsCoverCardInRoots(roots, cfg = {}) {
 export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
   const UPLOAD_RE = /^(上传封面|更换封面|重新上传|本地上传|上传图片)$/;
   const STRICT_PORTAL_UPLOAD_RE = /^(上传封面|重新上传|本地上传|上传图片)$/;
-  const CONFIRM_RE = /^(确认|确定|完成)$/;
+  const CONFIRM_RE = /^(确认|确定|完成|保存|下一步)$/;
   const CANCEL_RE = /^(取消|关闭)$/;
   // Aligned with card inspector selectors so main-form cover cards (including `img-popover-wrap`)
   // are never mistaken for a portaled cover dialog.
@@ -533,7 +533,7 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
   const isDisabledBtn = (btn) =>
     Boolean(
       btn?.disabled ||
-        /disabled/i.test(String(btn?.className || '')) ||
+        /disabled|loading/i.test(String(btn?.className || '')) ||
         btn?.getAttribute?.('aria-disabled') === 'true',
     );
 
@@ -598,46 +598,79 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
   const findConfirmBtnIn = (scopes, root, rootName, offsetX, offsetY) => {
     const candidates = [];
     const seen = new Set();
-    const addBtn = (btn, priority) => {
+    const effectiveZ = (node) => {
+      let bestZ = 0;
+      for (let cur = node; cur && cur.nodeType === 1; cur = cur.parentElement) {
+        const st = getStyle(cur);
+        const z = Number(st?.zIndex);
+        if (Number.isFinite(z) && z > bestZ) bestZ = z;
+      }
+      return bestZ;
+    };
+    const domDepth = (node) => {
+      let d = 0;
+      for (let cur = node?.parentElement; cur && cur.nodeType === 1; cur = cur.parentElement) d++;
+      return d;
+    };
+    const addBtn = (btn, priority, orderIndex) => {
       if (!btn || seen.has(btn)) return;
       seen.add(btn);
       if (!isVisible(btn)) return;
       const r = btn.getBoundingClientRect();
-      if (!r || r.width <= 20 || r.height <= 14) return;
+      if (!r || r.width <= 20 || r.height <= 14 || r.width > 320 || r.height > 90) return;
+      if ((btn.childElementCount || 0) > 3) return;
       const t = compactOf(btn);
       if (priority > 0 && !CONFIRM_RE.test(t)) return;
       const disabled = isDisabledBtn(btn);
       const isPrimary = /primary/i.test(String(btn.className || ''));
-      candidates.push({ btn, priority, disabled, isPrimary, text: t });
+      candidates.push({
+        btn,
+        priority,
+        disabled,
+        isPrimary,
+        text: t,
+        z: effectiveZ(btn),
+        depth: domDepth(btn),
+        orderIndex,
+      });
     };
 
-    // Priority 0: explicit `.cover-set-footer` confirm/primary button (never cancel or empty-text icon buttons)
+    // Priority 0: explicit `.cover-set-footer` confirm/primary button (supports <button>, <a>, and WeUI `.weui-desktop-btn`)
+    let seq = 0;
     for (const btn of Array.from(
-      root.querySelectorAll('.cover-set-footer button.weui-desktop-btn_primary, .cover-set-footer button'),
+      root.querySelectorAll(
+        '.cover-set-footer button.weui-desktop-btn_primary, .cover-set-footer a.weui-desktop-btn_primary, .cover-set-footer .weui-desktop-btn_primary, .cover-set-footer button, .cover-set-footer a, .cover-set-footer [role="button"]',
+      ),
     )) {
       const t = compactOf(btn);
       const isPrimary = /primary/i.test(String(btn.className || ''));
       if (CONFIRM_RE.test(t) || (isPrimary && !/取消|关闭|返回|上一步|删除/.test(t))) {
-        addBtn(btn, 0);
+        addBtn(btn, 0, seq++);
       }
     }
 
-    // Priority 1: buttons inside detected cover dialog scopes (never whole root!)
+    // Priority 1: buttons inside detected cover dialog scopes (including WeUI <a>/.weui-desktop-btn controls)
     for (const sc of scopes) {
       if (!sc || typeof sc.querySelectorAll !== 'function') continue;
       for (const btn of Array.from(
-        sc.querySelectorAll('.weui-desktop-dialog__ft button, .finder-dialog-footer button, button, [role="button"]'),
+        sc.querySelectorAll(
+          '.weui-desktop-dialog__ft button, .weui-desktop-dialog__ft a, .weui-desktop-dialog__ft .weui-desktop-btn, .finder-dialog-footer button, .finder-dialog-footer a, .finder-dialog-footer .weui-desktop-btn, .weui-desktop-btn, button, a, [role="button"]',
+        ),
       )) {
-        addBtn(btn, 1);
+        addBtn(btn, 1, seq++);
       }
     }
 
     if (!candidates.length) return null;
+    // Prefer enabled buttons first; among enabled buttons prefer highest-z overlay (e.g. inner cropper sub-dialog),
+    // then explicit `.cover-set-footer` priority, then primary styling, then deeper/later DOM order.
     candidates.sort(
       (a, b) =>
         Number(a.disabled) - Number(b.disabled) ||
+        b.z - a.z ||
         a.priority - b.priority ||
-        Number(b.isPrimary) - Number(a.isPrimary),
+        Number(b.isPrimary) - Number(a.isPrimary) ||
+        b.orderIndex - a.orderIndex,
     );
     const best = candidates[0];
     return {
@@ -731,13 +764,13 @@ export function inspectChannelsCoverDialogInRoots(roots, cfg = {}) {
       );
       if (hasImgInput) return true;
 
-      const hasConfirmBtn = Array.from(el.querySelectorAll('button, [role="button"]')).some(
+      const hasConfirmBtn = Array.from(el.querySelectorAll('.weui-desktop-btn, button, a, [role="button"]')).some(
         (b) => isVisible(b) && CONFIRM_RE.test(compactOf(b)) && b.getBoundingClientRect().width > 20,
       );
       if (hasConfirmBtn) return true;
 
       const cls = String(el.className || '');
-      if (/cover-dialog|cover-modal|cover-set/i.test(cls) && /封面|裁剪|上传|确认|确定|完成/.test(txt)) {
+      if (/cover-dialog|cover-modal|cover-set/i.test(cls) && /封面|裁剪|上传|确认|确定|完成|保存|下一步/.test(txt)) {
         return true;
       }
       return false;
@@ -1134,9 +1167,10 @@ export async function uploadSingleChannelsCoverSlot(
     retryPauseMs = [450, 750],
     chooserTimeoutMs = 10_000,
     previewPauseMs = [2200, 3400],
-    confirmWaitTicks = 8,
+    confirmWaitTicks = 14,
     confirmWaitPauseMs = [400, 650],
     confirmSettlePauseMs = [700, 1200],
+    confirmMaxRounds = 2,
     closeMaxTicks = 16,
     closePollPauseMs = [380, 620],
     confirmClosePauseMs = [120, 220],
@@ -1453,40 +1487,70 @@ export async function uploadSingleChannelsCoverSlot(
 
   await human.pause(previewPauseMs[0], previewPauseMs[1], `${labelHint}封面上传与裁剪预览`);
 
-  // 4. Wait briefly for enabled 「确认」 button across all roots, then click confirm
-  for (let c = 0; c < confirmWaitTicks; c++) {
-    const st = await inspectDialog().catch(() => null);
-    if (!st?.open) break;
-    if (st.confirmButton && !st.confirmButton.disabled) break;
-    if (c < confirmWaitTicks - 1) {
-      await human.pause(confirmWaitPauseMs[0], confirmWaitPauseMs[1]);
+  // 4-5. Confirm cover (supports both single-step dialogs and 2-step cropper -> outer cover editor dialogs)
+  //      and explicitly wait until the cover editor dialog finishes closing/unmounting (2 consecutive closed reads).
+  const maxConfirmPasses = Math.max(1, Number(confirmMaxRounds) || 1);
+  let closedAfterConfirm = { closed: false, ticks: 0 };
+
+  for (let round = 1; round <= maxConfirmPasses; round++) {
+    let dialogOpenNow = true;
+    for (let c = 0; c < confirmWaitTicks; c++) {
+      const st = await inspectDialog().catch(() => null);
+      if (st && st.open === false) {
+        dialogOpenNow = false;
+        break;
+      }
+      if (st?.confirmButton && !st.confirmButton.disabled) break;
+      if (c < confirmWaitTicks - 1) {
+        await human.pause(confirmWaitPauseMs[0], confirmWaitPauseMs[1]);
+      }
     }
-  }
 
-  const confirmed = await human.clickWithScroll(
-    () =>
-      inspectDialog().then((st) =>
-        st?.confirmButton && !st.confirmButton.disabled ? st.confirmButton : null,
-      ),
-    { kind: 'button', step: `wxch_cover_confirm_${meta.slotKind}` },
-  );
+    if (!dialogOpenNow) {
+      closedAfterConfirm = await waitChannelsCoverDialogClosed(page, human, {
+        ...closeWaitOpts,
+        initialPause: false,
+      });
+      if (closedAfterConfirm.closed) break;
+    }
 
-  if (!confirmed.ok) {
-    await dismissChannelsCoverDialog(page, human, {
+    const confirmed = await human.clickWithScroll(
+      () =>
+        inspectDialog().then((st) =>
+          st?.confirmButton && !st.confirmButton.disabled ? st.confirmButton : null,
+        ),
+      {
+        kind: 'button',
+        step: round === 1 ? `wxch_cover_confirm_${meta.slotKind}` : `wxch_cover_confirm_step${round}_${meta.slotKind}`,
+      },
+    );
+
+    if (!confirmed.ok) {
+      if (round === 1) {
+        await dismissChannelsCoverDialog(page, human, {
+          ...closeWaitOpts,
+          maxTicks: Math.min(8, closeMaxTicks),
+          step: `wxch_cover_dismiss_confirm_${meta.slotKind}`,
+        });
+        return recordFailure('confirm_button_not_found', `${labelHint}(${ratioHint})封面弹窗未找到可用确认按钮`);
+      }
+      closedAfterConfirm = await waitChannelsCoverDialogClosed(page, human, {
+        ...closeWaitOpts,
+        initialPause: false,
+      });
+      break;
+    }
+
+    const roundCloseTicks = round < maxConfirmPasses ? Math.min(4, closeMaxTicks) : closeMaxTicks;
+    closedAfterConfirm = await waitChannelsCoverDialogClosed(page, human, {
       ...closeWaitOpts,
-      maxTicks: Math.min(8, closeMaxTicks),
-      step: `wxch_cover_dismiss_confirm_${meta.slotKind}`,
+      maxTicks: roundCloseTicks,
+      initialPause: true,
+      initialPauseMs: confirmSettlePauseMs,
+      label: round === 1 ? `${labelHint}封面确认后` : `${labelHint}封面二次确认后`,
     });
-    return recordFailure('confirm_button_not_found', `${labelHint}(${ratioHint})封面弹窗未找到可用确认按钮`);
+    if (closedAfterConfirm.closed) break;
   }
-
-  // 5. Explicitly wait until the cover editor dialog finishes closing/unmounting (2 consecutive closed reads)
-  const closedAfterConfirm = await waitChannelsCoverDialogClosed(page, human, {
-    ...closeWaitOpts,
-    initialPause: true,
-    initialPauseMs: confirmSettlePauseMs,
-    label: `${labelHint}封面确认后`,
-  });
 
   if (!closedAfterConfirm.closed) {
     await dismissChannelsCoverDialog(page, human, {

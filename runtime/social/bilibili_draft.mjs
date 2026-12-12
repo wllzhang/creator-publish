@@ -28,6 +28,11 @@ import {
   createUploadWatchdog,
 } from '../lib/ego_dom.mjs';
 import { declareBilibiliAiGenerated } from '../lib/ai_declare.mjs';
+import {
+  findBilibiliCoverConfirmButtonInDom,
+  inspectBilibiliCoverStateInDom,
+  selectBilibiliPartition,
+} from '../lib/bilibili_form.mjs';
 
 function ensureCoverFile(videoFile, explicitCover) {
   if (explicitCover && fs.existsSync(explicitCover.replace(/\//g, path.sep))) {
@@ -993,57 +998,21 @@ try {
     await human.pause(450, 850);
   }
 
-  // 3) Partition selection
+  // 3) Partition selection (verified with alias fallback + structured telemetry on mismatch)
   const explicitPartition = job.partition || job.category;
   const targetPartition = explicitPartition || inferBilibiliPartition(title, allTags);
   console.log(`[bili] 目标分区: ${targetPartition} (显式指定: ${explicitPartition ? '是' : '否，智能推断'})`);
   try {
-    const currentPart = await page.evaluate(() =>
-      (document.querySelector('.video-human-type .select-controller')?.innerText || '').trim(),
-    );
-    if (!currentPart.includes(targetPartition)) {
-      const openDrop = await human.clickWithScroll(
-        () =>
-          page.evaluate(() => {
-            const ctrl = document.querySelector('.video-human-type .select-controller');
-            if (!ctrl) return null;
-            const r = ctrl.getBoundingClientRect();
-            return r.width > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-          }),
-        { kind: 'button', step: 'bili_open_partition' },
-      );
-      if (openDrop.ok) {
-        await human.pause(550, 900);
-        await human.clickWithScroll(
-          () =>
-            page.evaluate((target) => {
-              const items = Array.from(document.querySelectorAll('.video-human-type .drop-list-v2-item'));
-              const hit = items.find((el) => {
-                const titleAttr = (el.getAttribute('title') || '').trim();
-                const text = (el.innerText || '').trim();
-                return titleAttr === target || text.includes(target);
-              });
-              if (!hit) return null;
-              const r = hit.getBoundingClientRect();
-              const drop = hit.closest('.drop-list-v2-container, [class*="drop-list"]');
-              const dr = drop ? drop.getBoundingClientRect() : null;
-              return r.width > 0
-                ? {
-                    x: r.left,
-                    y: r.top,
-                    width: r.width,
-                    height: r.height,
-                    containerBox: dr && dr.width > 40 && dr.height > 40 ? { x: dr.left, y: dr.top, width: dr.width, height: dr.height } : null,
-                  }
-                : null;
-            }, targetPartition),
-          { kind: 'button', step: 'bili_pick_partition' },
-        );
-        await human.pause(550, 900, '选择分区后');
-      }
-    }
+    await selectBilibiliPartition(page, human, targetPartition, { telemetry });
   } catch (e) {
     console.warn('[bili] 分区选择 note:', String(e?.message || e).slice(0, 100));
+    telemetry.recordFallback({
+      code: 'BILIBILI_PARTITION_UNCONFIRMED',
+      severity: 'medium',
+      step: 'bili_pick_partition',
+      message: `B站稿件分区选择异常（目标「${targetPartition}」）：${String(e?.message || e).slice(0, 100)}`,
+      recommendation: `请在保留打开的B站投稿页中手动核对并切换分区为「${targetPartition}」`,
+    });
   }
 
   await clearExistingTags(page, human);
@@ -1145,13 +1114,26 @@ try {
           }),
         { kind: 'button', step: 'bili_open_cover_modal' },
       );
-      if (openedCover.ok) {
+      if (!openedCover.ok) {
+        telemetry.recordFallback({
+          code: 'COVER_UPLOAD_SLOT_FAILED',
+          severity: 'medium',
+          step: 'bili_cover_upload',
+          message: 'B站自定义封面入口未定位成功，未能打开封面制作弹窗',
+          recommendation: '请在保留打开的B站投稿页中手动上传封面图片',
+        });
+      } else {
         await human.pause(1400, 2200, '等待封面制作弹窗');
 
-        // New 2026 UI: `.cover-editor-panel-canvas` directly exposes two `<input type="file">` (4:3 + 16:9)
-        const canvasInputCount = await page
-          .evaluate(() => document.querySelectorAll('.cover-editor-panel-canvas input[type="file"]').length)
-          .catch(() => 0);
+        // Poll briefly for 2026 `.cover-editor-panel-canvas` dual `<input type="file">` (4:3 + 16:9) to mount
+        let canvasInputCount = 0;
+        for (let m = 0; m < 6; m++) {
+          canvasInputCount = await page
+            .evaluate(() => document.querySelectorAll('.cover-editor-panel-canvas input[type="file"]').length)
+            .catch(() => 0);
+          if (canvasInputCount > 0) break;
+          await human.pause(400, 600);
+        }
 
         if (canvasInputCount >= 2 && typeof page.locator === 'function') {
           await page.locator('.cover-editor-panel-canvas input[type="file"]').nth(0).setInputFiles(cover4x3);
@@ -1201,49 +1183,20 @@ try {
           await human.pause(2400, 3600, '封面上传');
         }
 
+        // Wait briefly for cover submit button to become enabled (skip disabled/loading state while blob uploads)
+        for (let w = 0; w < 10; w++) {
+          const btnState = await page.evaluate(findBilibiliCoverConfirmButtonInDom).catch(() => null);
+          if (!btnState || !btnState.disabled) break;
+          await human.pause(450, 650);
+        }
+
         // Click bottom-right 「完成」 / 「确认」 button inside outer `.cover-editor.bcc-dialog__wrap`
         // (modal is 1220×904 inside a fixed overflow:auto wrap, so pass containerBox for X+Y wheel scrolling!)
         const confirmCover = await human.clickWithScroll(
           () =>
-            page.evaluate(() => {
-              const wrap =
-                Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).find((el) => {
-                  const r = el.getBoundingClientRect();
-                  return r.width > 350 && r.height > 250 && /封面制作|首页推荐封面|个人空间封面/.test(el.innerText || '');
-                }) ||
-                Array.from(document.querySelectorAll('.bcc-dialog, [role="dialog"]')).find((el) => {
-                  const r = el.getBoundingClientRect();
-                  return r.width > 350 && r.height > 250 && /封面制作|首页推荐封面|个人空间封面/.test(el.innerText || '');
-                });
-              if (!wrap) return null;
-              const wr = wrap.getBoundingClientRect();
-              // Aim wheel containerBox at the top-right non-canvas area of `.cover-editor` so wheeling
-              // never lands on the interactive cropper canvas and reliably scrolls `完成` into view.
-              const containerBox =
-                wr.width > 200 && wr.height > 200
-                  ? {
-                      x: wr.left + wr.width * 0.68,
-                      y: wr.top + 28,
-                      width: Math.max(80, wr.width * 0.28),
-                      height: Math.min(220, Math.max(80, wr.height * 0.3)),
-                    }
-                  : null;
-              const directSubmit = wrap.querySelector('.button.submit');
-              let clickable = null;
-              if (directSubmit && directSubmit.getBoundingClientRect().width > 20) {
-                clickable = directSubmit;
-              } else {
-                const btns = Array.from(wrap.querySelectorAll('button, [role="button"], .bcc-button, .button, div, span')).filter((b) => {
-                  const r = b.getBoundingClientRect();
-                  return r.width > 30 && r.height > 20 && !b.disabled && b.childElementCount <= 1;
-                });
-                clickable =
-                  btns.find((b) => /^(完成|确定|确认|保存)$/.test((b.innerText || '').replace(/\s+/g, '').trim())) || null;
-              }
-              if (!clickable) return null;
-              const r = clickable.getBoundingClientRect();
-              return { x: r.left, y: r.top, width: r.width, height: r.height, containerBox };
-            }),
+            page
+              .evaluate(findBilibiliCoverConfirmButtonInDom)
+              .then((st) => (st && !st.disabled ? st : null)),
           {
             kind: 'button',
             step: 'bili_cover_confirm',
@@ -1258,7 +1211,7 @@ try {
                   Array.from(wrap.querySelectorAll('button, .button, .bcc-button')).find((b) =>
                     /^(完成|确定|确认|保存)$/.test((b.innerText || '').replace(/\s+/g, '').trim()),
                   );
-                if (!btn) return false;
+                if (!btn || btn.disabled || /disabled|loading/i.test(String(btn.className || ''))) return false;
                 btn.click(); // @fingerprint-fallback: narrow viewport fixed cover-editor modal confirm
                 return true;
               }),
@@ -1299,37 +1252,16 @@ try {
           if (stillAfterSync) {
             await human.clickWithScroll(
               () =>
-                page.evaluate(() => {
-                  const wrap = Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).find(
-                    (el) => el.getBoundingClientRect().width > 350 && /封面制作|首页推荐封面/.test(el.innerText || ''),
-                  );
-                  if (!wrap) return null;
-                  const btn = wrap.querySelector('.button.submit');
-                  if (!btn) return null;
-                  const r = btn.getBoundingClientRect();
-                  const wr = wrap.getBoundingClientRect();
-                  return r.width > 20
-                    ? {
-                        x: r.left,
-                        y: r.top,
-                        width: r.width,
-                        height: r.height,
-                        containerBox: {
-                          x: wr.left + wr.width * 0.68,
-                          y: wr.top + 28,
-                          width: Math.max(80, wr.width * 0.28),
-                          height: Math.min(220, Math.max(80, wr.height * 0.3)),
-                        },
-                      }
-                    : null;
-                }),
+                page
+                  .evaluate(findBilibiliCoverConfirmButtonInDom)
+                  .then((st) => (st && !st.disabled ? st : null)),
               { kind: 'button', step: 'bili_cover_confirm_after_sync' },
             );
             await human.pause(1800, 2600, '同步后确认提交封面');
           }
         }
 
-        // Wait briefly for cover modal close animation before checking stuck state
+        // Wait briefly for cover modal close animation; retry enabled submit once before cancelling
         let stuckOpen = false;
         for (let w = 0; w < 8; w++) {
           stuckOpen = await page.evaluate(() =>
@@ -1340,6 +1272,28 @@ try {
           );
           if (!stuckOpen) break;
           await human.pause(400, 600);
+        }
+        if (stuckOpen) {
+          const retrySubmit = await human.clickWithScroll(
+            () =>
+              page
+                .evaluate(findBilibiliCoverConfirmButtonInDom)
+                .then((st) => (st && !st.disabled ? st : null)),
+            { kind: 'button', step: 'bili_cover_confirm_retry' },
+          );
+          if (retrySubmit.ok) {
+            await human.pause(1400, 2000, '二次确认提交封面');
+            for (let w = 0; w < 6; w++) {
+              stuckOpen = await page.evaluate(() =>
+                Array.from(document.querySelectorAll('.cover-editor.bcc-dialog__wrap, .bcc-dialog__wrap')).some((el) => {
+                  const r = el.getBoundingClientRect();
+                  return r.width > 300 && r.height > 200 && /封面制作|首页推荐封面/.test(el.innerText || '');
+                }),
+              );
+              if (!stuckOpen) break;
+              await human.pause(400, 600);
+            }
+          }
         }
         if (stuckOpen) {
           console.warn('[bili] 封面制作弹窗确认后仍未关闭，尝试点击「取消」/关闭按钮防止遮挡后续表单');
@@ -1375,28 +1329,32 @@ try {
           await human.pause(600, 900);
         }
 
-        const coverRendered = await page.evaluate(() => {
-          const empty = document.querySelector('.cover-empty');
-          if (empty && empty.getBoundingClientRect().width > 0) return false;
-          const coverEl = document.querySelector('.cover-main, .cover-slot, .cover');
-          if (!coverEl) return false;
-          const hasImg = Array.from(coverEl.querySelectorAll('img')).some(
-            (im) => im.getBoundingClientRect().width > 40 && im.naturalWidth > 0,
-          );
-          const hasBg = Array.from(coverEl.querySelectorAll('*')).some((el) => {
-            const bg = getComputedStyle(el).backgroundImage || '';
-            return bg.includes('url(') && el.getBoundingClientRect().width > 60;
-          });
-          return hasImg || hasBg || !empty;
-        });
+        const coverState = await page.evaluate(inspectBilibiliCoverStateInDom).catch(() => ({ rendered: false }));
+        const coverRendered = Boolean(coverState?.rendered);
         console.log(
           coverRendered
             ? `BILIBILI_COVER_SET (confirm=${confirmCover.ok})`
-            : `BILIBILI_COVER_UNCONFIRMED (confirm=${confirmCover.ok})`,
+            : `BILIBILI_COVER_UNCONFIRMED (confirm=${confirmCover.ok}, state=${JSON.stringify(coverState)})`,
         );
+        if (!coverRendered) {
+          telemetry.recordFallback({
+            code: 'COVER_UPLOAD_SLOT_FAILED',
+            severity: 'medium',
+            step: 'bili_cover_upload',
+            message: `B站自定义封面未能确认生效（confirm=${confirmCover.ok}, stuckOpen=${stuckOpen}）`,
+            recommendation: '请在保留打开的B站投稿页/草稿编辑页中手动检查并补传封面',
+          });
+        }
       }
     } catch (e) {
       console.warn('[bili] 封面上传异常:', String(e?.message || e));
+      telemetry.recordFallback({
+        code: 'COVER_UPLOAD_SLOT_FAILED',
+        severity: 'medium',
+        step: 'bili_cover_upload',
+        message: `B站自定义封面上传异常：${String(e?.message || e).slice(0, 120)}`,
+        recommendation: '请在保留打开的B站投稿页/草稿编辑页中手动检查并补传封面',
+      });
     }
   }
 

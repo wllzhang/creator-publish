@@ -664,7 +664,9 @@ export function scanCodebaseAntiPatterns(runtimeDir) {
   }
   const extraFiles = [
     path.join(runtimeDir, 'lib', 'ai_declare.mjs'),
+    path.join(runtimeDir, 'lib', 'bilibili_form.mjs'),
     path.join(runtimeDir, 'lib', 'channels_cover.mjs'),
+    path.join(runtimeDir, 'lib', 'douyin_stash.mjs'),
     path.join(runtimeDir, 'wechat', 'mp_original_ego.mjs'),
   ];
   for (const f of extraFiles) {
