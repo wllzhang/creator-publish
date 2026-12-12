@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { uniqueNewDraft, readDraftListFromRoots } from '../runtime/lib/draft_list.mjs';
 import vm from 'node:vm';
-import { guardDouyinStash } from '../runtime/lib/douyin_stash.mjs';
+import { findDouyinStashControlBox, guardDouyinStash } from '../runtime/lib/douyin_stash.mjs';
 import { explicitSubmission, kindlePageId, readKindleShelf } from '../runtime/lib/kdp_identity.mjs';
 
 const run = promisify(execFile);
@@ -70,6 +70,244 @@ test('stash protection stops initial upload and retries, including ambiguous rep
   await assert.rejects(guardDouyinStash(page, {
     clickWithScroll: async () => ({ok: ++clicks === 1}), pause: async () => {},
   }, true), /CONFIRM_UNAVAILABLE/);
+
+  // Direct discard (current Douyin UI removes banner immediately without opening a modal)
+  let stashPresent = true;
+  let directClicks = 0;
+  await guardDouyinStash(
+    { evaluate: async () => stashPresent },
+    {
+      clickWithScroll: async () => {
+        directClicks++;
+        stashPresent = false;
+        return { ok: true };
+      },
+      pause: async () => {},
+    },
+    true,
+  );
+  assert.equal(directClicks, 1);
+
+  // Two-step discard with confirmation modal still succeeds when modal clears the banner
+  let modalStash = true;
+  let modalClicks = 0;
+  await guardDouyinStash(
+    { evaluate: async () => modalStash },
+    {
+      clickWithScroll: async () => {
+        modalClicks++;
+        if (modalClicks === 2) modalStash = false;
+        return { ok: true };
+      },
+      pause: async () => {},
+    },
+    true,
+  );
+  assert.equal(modalClicks, 2);
+});
+
+test('findDouyinStashControlBox matches Douyin form-hint banner, Semi UI modals, and fails closed when ambiguous', () => {
+  const runInDom = (nodes, confirm) => {
+    const matchSelector = (el, sel) =>
+      sel.split(',').some((part) => {
+        const s = part.trim();
+        if (s === '[role="alert"]') return el.role === 'alert';
+        if (s === '[role="dialog"]') return el.role === 'dialog';
+        if (s === '[role="button"]') return el.role === 'button';
+        const attrMatch = s.match(/^\[class\*="([^"]+)"\]$/);
+        if (attrMatch) return (el.className || '').includes(attrMatch[1]);
+        return el.tag === s.toUpperCase();
+      });
+    const collect = (root, sel) => {
+      const out = [];
+      const walk = (node) => {
+        for (const child of node.children || []) {
+          if (matchSelector(child, sel)) out.push(child);
+          walk(child);
+        }
+      };
+      walk(root);
+      return out;
+    };
+    const hydrate = (spec) => {
+      const el = {
+        tag: spec.tag.toUpperCase(),
+        className: spec.className || '',
+        role: spec.role || null,
+        innerText: spec.innerText || '',
+        offsetWidth: spec.offsetWidth ?? (spec.rect?.width ?? 100),
+        children: [],
+        getBoundingClientRect: () => spec.rect || { x: 0, y: 0, width: 100, height: 30 },
+        contains(target) {
+          return this.children.some((c) => c === target || c.contains(target));
+        },
+        querySelectorAll(sel) {
+          return collect(this, sel);
+        },
+      };
+      el.children = (spec.children || []).map(hydrate);
+      return el;
+    };
+    const root = hydrate({ tag: 'BODY', children: nodes });
+    const fn = vm.runInNewContext(`(${findDouyinStashControlBox.toString()})`, {
+      document: { querySelectorAll: (sel) => collect(root, sel) },
+    });
+    const raw = fn(confirm);
+    return raw == null ? raw : JSON.parse(JSON.stringify(raw));
+  };
+
+  // 1) Live 2026 Douyin DOM: div.form-hint-* with nested span.give-up-*
+  const liveDom = [
+    {
+      tag: 'DIV',
+      className: 'micro-wrapper-OGvOEm',
+      innerText: '发布视频 你还有上次未发布的视频，是否继续编辑？ 继续编辑放弃 点击上传 ' + 'x'.repeat(220),
+      rect: { x: 220, y: 48, width: 1658, height: 861 },
+      children: [
+        {
+          tag: 'DIV',
+          className: 'form-hint-qb3FwB',
+          innerText: '你还有上次未发布的视频，是否继续编辑？ 继续编辑放弃',
+          rect: { x: 244, y: 129, width: 1610, height: 44 },
+          children: [
+            {
+              tag: 'DIV',
+              innerText: '你还有上次未发布的视频，是否继续编辑？',
+              rect: { x: 261, y: 141, width: 298, height: 20 },
+              children: [
+                {
+                  tag: 'SPAN',
+                  className: 'hint-text-mk8oZE hint-O87oXO',
+                  innerText: '你还有上次未发布的视频，是否继续编辑？',
+                  rect: { x: 293, y: 141, width: 266, height: 20 },
+                },
+              ],
+            },
+            {
+              tag: 'DIV',
+              innerText: '继续编辑放弃',
+              rect: { x: 1713, y: 140, width: 108, height: 21 },
+              children: [
+                {
+                  tag: 'SPAN',
+                  className: 'hint-text-mk8oZE continue-s888XU',
+                  innerText: '继续编辑',
+                  rect: { x: 1713, y: 141, width: 56, height: 18 },
+                },
+                {
+                  tag: 'SPAN',
+                  className: 'hint-text-mk8oZE give-up-Tv8CCI',
+                  innerText: '放弃',
+                  rect: { x: 1793, y: 141, width: 28, height: 18 },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  assert.deepEqual(runInDom(liveDom, false), { x: 1793, y: 141, width: 28, height: 18 });
+
+  // 2) Semi UI confirmation modal with nested modal wrappers + button>span still resolves uniquely
+  const semiModalDom = [
+    {
+      tag: 'DIV',
+      className: 'semi-modal-wrap',
+      innerText: '确认放弃暂存视频？ 取消 确定',
+      rect: { x: 0, y: 0, width: 1440, height: 900 },
+      children: [
+        {
+          tag: 'DIV',
+          className: 'semi-modal',
+          role: 'dialog',
+          innerText: '确认放弃暂存视频？ 取消 确定',
+          rect: { x: 480, y: 300, width: 480, height: 220 },
+          children: [
+            {
+              tag: 'DIV',
+              className: 'semi-modal-content',
+              innerText: '确认放弃暂存视频？ 取消 确定',
+              rect: { x: 480, y: 300, width: 480, height: 220 },
+              children: [
+                {
+                  tag: 'DIV',
+                  className: 'semi-modal-body',
+                  innerText: '确认放弃暂存视频？',
+                  rect: { x: 504, y: 356, width: 432, height: 48 },
+                },
+                {
+                  tag: 'DIV',
+                  className: 'semi-modal-footer',
+                  innerText: '取消 确定',
+                  rect: { x: 504, y: 444, width: 432, height: 40 },
+                  children: [
+                    {
+                      tag: 'BUTTON',
+                      className: 'semi-button',
+                      innerText: '取消',
+                      rect: { x: 760, y: 448, width: 72, height: 32 },
+                      children: [{ tag: 'SPAN', innerText: '取消', rect: { x: 780, y: 454, width: 32, height: 20 } }],
+                    },
+                    {
+                      tag: 'BUTTON',
+                      className: 'semi-button',
+                      innerText: '确定',
+                      rect: { x: 848, y: 448, width: 72, height: 32 },
+                      children: [{ tag: 'SPAN', innerText: '确定', rect: { x: 868, y: 454, width: 32, height: 20 } }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  assert.deepEqual(runInDom(semiModalDom, true), { x: 868, y: 454, width: 32, height: 20 });
+
+  // 3) Compact container fallback (no alert/banner/hint class, height <= 180) matches uniquely
+  const fallbackDom = [
+    {
+      tag: 'DIV',
+      className: 'page-root',
+      innerText: '你还有上次未发布的视频，是否继续编辑？ 放弃 ' + 'x'.repeat(200),
+      rect: { x: 0, y: 0, width: 1440, height: 860 },
+      children: [
+        {
+          tag: 'DIV',
+          className: 'notice-bar-xyz',
+          innerText: '你还有上次未发布的视频，是否继续编辑？ 继续编辑 放弃',
+          rect: { x: 240, y: 120, width: 1200, height: 48 },
+          children: [
+            { tag: 'SPAN', innerText: '继续编辑', rect: { x: 1300, y: 134, width: 56, height: 20 } },
+            { tag: 'SPAN', innerText: '放弃', rect: { x: 1380, y: 134, width: 28, height: 20 } },
+          ],
+        },
+      ],
+    },
+  ];
+  assert.deepEqual(runInDom(fallbackDom, false), { x: 1380, y: 134, width: 28, height: 20 });
+
+  // 4) Ambiguous sibling banners fail closed (return null)
+  const ambiguousDom = [
+    {
+      tag: 'DIV',
+      className: 'form-hint-a',
+      innerText: '你还有上次未发布的视频 放弃',
+      rect: { x: 10, y: 10, width: 600, height: 44 },
+      children: [{ tag: 'SPAN', innerText: '放弃', rect: { x: 560, y: 20, width: 28, height: 18 } }],
+    },
+    {
+      tag: 'DIV',
+      className: 'form-hint-b',
+      innerText: '你还有上次未发布的视频 放弃',
+      rect: { x: 10, y: 64, width: 600, height: 44 },
+      children: [{ tag: 'SPAN', innerText: '放弃', rect: { x: 560, y: 74, width: 28, height: 18 } }],
+    },
+  ];
+  assert.equal(runInDom(ambiguousDom, false), null);
 });
 
 test('KDP evidence is manuscript-specific even for duplicate titles', t => {
