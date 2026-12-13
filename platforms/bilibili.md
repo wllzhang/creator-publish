@@ -25,6 +25,8 @@ allowed_modes: [ready, draft, submit]
 
 ## behavior
 
+- Verifies real login session via `api.bilibili.com/x/web-interface/nav` (`credentials: "include"`) before uploading to prevent wasted uploads on expired "fake logged-in" sessions.
+- When two distinct covers (`--cover` 4:3 and `--cover-horizontal` 16:9) are supplied, verifies `#editor_4_3`/`#editor_16_9` parent `active` class tokens and clicks **「不同步」** on the sync prompt so 4:3 never overwrites 16:9.
 - Explicitly verifies/selects **类型「自制」** (classic radio or 2026 `更多设置 → 内容为自制：未经作者允许，禁止转载`).
 - Clears stale `.label-item-v2-container` tags before inserting `topics`, and verifies each tag chip after `Enter` (with humanized retry).
 - By default (`autoHotspot`), adds up to 3 relevant `推荐标签` pills into remaining slots and associates `参与话题` (`活动`) via matching pills or `搜索更多话题`.

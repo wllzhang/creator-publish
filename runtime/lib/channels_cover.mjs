@@ -1379,9 +1379,35 @@ export async function uploadSingleChannelsCoverSlot(
 
     // Poll across ALL roots for cover editor upload trigger or attachable dialog-scoped image <input type="file">
     let sawDialogOpen = false;
+    let handledDirectEdit = false;
     dialogState = null;
     for (let i = 0; i < dialogWaitTicks; i++) {
       await human.pause(dialogPollPauseMs[0], dialogPollPauseMs[1]);
+      // Handle landscape 2nd-cover prompt 「使用此素材作为封面？」 -> 「直接编辑」
+      if (!handledDirectEdit && typeof human.clickBox === 'function') {
+        const directEditBox = await evalRoots(page, (roots) => {
+          for (const { root, offsetX, offsetY } of roots) {
+            if (!root || typeof root.querySelectorAll !== 'function') continue;
+            const btn = Array.from(root.querySelectorAll('button, a, div, span')).find((el) => {
+              if ((el.childElementCount || 0) > 1) return false;
+              const t = String(el.innerText || el.textContent || '').trim();
+              if (t !== '直接编辑') return false;
+              const r = el.getBoundingClientRect();
+              return r && r.width > 24 && r.height > 16 && r.height < 64;
+            });
+            if (btn) {
+              const r = btn.getBoundingClientRect();
+              return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+            }
+          }
+          return null;
+        }).catch(() => null);
+        if (directEditBox) {
+          handledDirectEdit = true;
+          await human.clickBox(directEditBox, { kind: 'button' });
+          await human.pause(dialogPollPauseMs[0], dialogPollPauseMs[1]);
+        }
+      }
       const st = await inspectDialog().catch(() => null);
       if (st?.open) sawDialogOpen = true;
       if (st?.uploadButton || st?.fileInput?.attachable) {

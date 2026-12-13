@@ -21,6 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { parseArgs, need } from './lib/cli_args.mjs';
 import { runEgoMjs, tmpJoin } from './lib/ego_util.mjs';
+import { runPreflight } from './lib/preflight.mjs';
 
 import { exportJson, readOwnedReceipt } from './lib/run_files.mjs';
 
@@ -80,7 +81,12 @@ function printHelp() {
   node runtime/run.mjs --platform <id> [platform fields...] [--mode ready|draft|submit]
     [--space-name <name>] [--space-id <id>] [--human-preset default|careful]
     [--upload-timeout-ms <ms>] [--allow-fingerprint-risk] [--result-file <path>]
-    [--shot-dir <dir>] [--keep-open]
+    [--shot-dir <dir>] [--keep-open] [--allow-download true|false] [--music <query|none>]
+    [--location <poi>] [--x-studio]
+
+  node runtime/run.mjs --preflight --platform <id> [--platforms a,b,c] [--title ...]
+    [--video <abs> | --images <a,b>] [--cover <abs>] [--schedule-time "YYYY-MM-DD HH:mm"]
+    [--allow-black-bars] [--skip-frame-audit]
 
   node runtime/run.mjs --audit-fingerprint --profile-id "<id>" [--online] [--result-file <path>]
 
@@ -105,6 +111,39 @@ const args = parseArgs(rawArgv);
 if (args.help || rawArgv.includes('-h') || rawArgv.length === 0) {
   printHelp();
   process.exit(0);
+}
+
+if (args.preflight === true || args.preflight === 'true' || args['dry-run'] === true || args['dry-run'] === 'true') {
+  const platformList = args.platforms
+    ? String(args.platforms).split(',').map((s) => s.trim()).filter(Boolean)
+    : args.platform
+      ? [String(args.platform).trim()]
+      : [];
+  const unknown = platformList.filter((p) => !ALL.has(p));
+  if (unknown.length) {
+    console.error('unknown platform(s):', unknown.join(', '));
+    console.error('supported:', [...ALL].join(', '));
+    process.exit(2);
+  }
+  const imagesList = args.images
+    ? String(args.images).split(',').map((s) => s.trim()).filter(Boolean)
+    : null;
+  const report = runPreflight({
+    platforms: platformList,
+    title: args.title || '',
+    shortTitle: args['short-title'] || '',
+    video: args.video || null,
+    images: imagesList,
+    cover: args.cover || null,
+    coverVertical: args['cover-vertical'] || null,
+    coverHorizontal: args['cover-horizontal'] || null,
+    scheduleTime: args['schedule-time'] || args.schedule || null,
+    allowBlackBars: args['allow-black-bars'] === true || args['allow-black-bars'] === 'true',
+    skipFrameAudit: args['skip-frame-audit'] === true || args['skip-frame-audit'] === 'true',
+    skipWindowCheck: args['skip-window-check'] === true || args['skip-window-check'] === 'true',
+  });
+  console.log(JSON.stringify(report, null, 2));
+  process.exit(report.ok ? 0 : 2);
 }
 
 if (args['audit-fingerprint'] === true || args['audit-fingerprint'] === 'true') {

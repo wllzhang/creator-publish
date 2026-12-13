@@ -9,6 +9,7 @@ import path from 'node:path';
 import { parseArgs, need } from './lib/cli_args.mjs';
 import { tmpJoin } from './lib/ego_util.mjs';
 import { parseScheduleTime } from './lib/ego_dom.mjs';
+import { validateScheduleForPlatform } from './lib/preflight.mjs';
 
 import { assertSupportedMode } from './lib/social_modes.mjs';
 import { randomUUID } from 'node:crypto';
@@ -88,7 +89,21 @@ if (!['default', 'careful'].includes(humanPreset)) {
 }
 const rawSchedule = args['schedule-time'] || args.schedule || null;
 const scheduleInfo = rawSchedule ? parseScheduleTime(rawSchedule) : null;
+if (rawSchedule) {
+  const schedCheck = validateScheduleForPlatform(platform, rawSchedule, { skipWindowCheck: true });
+  if (!schedCheck.ok) {
+    console.error(schedCheck.errors.join('; '));
+    process.exit(2);
+  }
+  for (const w of schedCheck.warnings) console.warn(`[schedule] ${w}`);
+}
 const scheduleTime = scheduleInfo ? scheduleInfo.dateTimeStr : null;
+const allowDownload = args['allow-download'] === undefined ? null : parseBoolFlag(args['allow-download'], true);
+const allowBlackBars = parseBoolFlag(args['allow-black-bars'], false);
+const authDeclaration = args['auth-declaration'] === undefined ? null : parseBoolFlag(args['auth-declaration'], false);
+const xStudio = parseBoolFlag(args['x-studio'], false);
+const location = args.location ? String(args.location).trim() : null;
+const music = args.music !== undefined && args.music !== null ? String(args.music).trim() : null;
 const PLATFORM_UPLOAD_TIMEOUT_ENV = {
   bilibili: 'BILIBILI_UPLOAD_TIMEOUT_MS',
   weixin_channels: 'WEIXIN_CHANNELS_UPLOAD_TIMEOUT_MS',
@@ -135,6 +150,12 @@ const job = {
   aiGenerated,
   noOriginal,
   noMassNotify,
+  allowDownload,
+  allowBlackBars,
+  authDeclaration,
+  xStudio,
+  location,
+  music,
   // video platforms
   video: absOrNull(args.video),
   title: args.title || null,

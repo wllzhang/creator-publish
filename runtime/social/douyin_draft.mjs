@@ -33,14 +33,30 @@ import { declareDouyinAiGenerated } from '../lib/ai_declare.mjs';
 
 import { guardDouyinStash } from '../lib/douyin_stash.mjs';
 import { assertSupportedMode } from '../lib/social_modes.mjs';
+import { muteAndPauseMedia } from '../lib/media_hygiene.mjs';
+import { calcDouyinTitleLength } from '../lib/preflight.mjs';
 
 const { job } = loadJob();
 const mode = job.mode || 'ready';
 assertSupportedMode('douyin', mode, job.submit);
-const videoPath = abs(job.video);
+const videoPath = job.video ? abs(job.video) : null;
+const imagePaths = Array.isArray(job.images) ? job.images.map((p) => abs(p)).filter(Boolean) : [];
+const isImageMode = !videoPath && imagePaths.length > 0;
+const titleMaxLen = isImageMode ? 20 : 30;
 const rawTitle = String(job.title || '').trim();
-const titleChars = Array.from(rawTitle);
-const title = titleChars.length > 30 ? titleChars.slice(0, 30).join('').replace(/[，。；：、,\s]+$/, '') : rawTitle;
+function clampDouyinTitle(raw, maxLen) {
+  let acc = 0;
+  let out = '';
+  for (const ch of String(raw || '').trim()) {
+    const w = /\p{Extended_Pictographic}/u.test(ch) ? 2 : 1;
+    if (acc + w > maxLen) break;
+    acc += w;
+    out += ch;
+  }
+  return out.replace(/[，。；：、,\s]+$/, '');
+}
+const rawTitleLen = calcDouyinTitleLength(rawTitle);
+const title = rawTitleLen > titleMaxLen ? clampDouyinTitle(rawTitle, titleMaxLen) : rawTitle;
 const rawTopics = Array.isArray(job.topics) ? job.topics : [];
 const topics = normalizeTopics(rawTopics, { max: 5 });
 const bodyText = job.body ? String(job.body).trim() : '';
@@ -48,6 +64,8 @@ const autoHotspot = job.autoHotspot !== false;
 const hotspotKeywords = deriveHotspotKeywords(job);
 const shotDir = resolveShotDir(job);
 const schedule = parseScheduleTime(job.scheduleTime);
+const allowDownload = job.allowDownload === undefined ? null : job.allowDownload;
+const musicQuery = job.music ? String(job.music).trim() : '';
 
 function existingFileOrNull(p) {
   if (!p) return null;
@@ -71,12 +89,185 @@ if (singleCover && (!coverVertical || !coverHorizontal)) {
   }
 }
 
-if (!videoPath || !title) throw new Error('job 需要 video + title');
-if (titleChars.length > 30) {
-  console.warn(`[dy] 抖音标题上限 30 字，已智能截断为: ${title}`);
+if ((!videoPath && !isImageMode) || !title) throw new Error('job 需要 (video 或 images[]) + title');
+if (rawTitleLen > titleMaxLen) {
+  console.warn(`[dy] 抖音${isImageMode ? '图文' : '视频'}标题上限 ${titleMaxLen} 字，已智能截断为: ${title}`);
 }
 if (rawTopics.length > 5) {
   console.warn(`[dy] 抖音单条最多支持 5 个 #话题，已截断前 5 个: ${topics.join(', ')}`);
+}
+
+async function dismissDouyinNoticeBubble(page, human) {
+  const box = await page
+    .evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('button, span, div')).find((el) => {
+        if (el.childElementCount > 1) return false;
+        const t = (el.innerText || '').trim();
+        if (t !== '知道了' && t !== '我知道了') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 16 && r.height > 12 && r.height < 56;
+      });
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    })
+    .catch(() => null);
+  if (box) {
+    await human.clickBox(box, { kind: 'button' });
+    await human.pause(300, 500, '关闭抖音提示气泡');
+  }
+}
+
+/**
+ * Switch right-side preview card back to 「预览视频」 after setting covers
+ * (setting covers switches to 「预览封面/标题」 and unmounts `<video>`).
+ */
+async function ensureDouyinVideoPreviewTab(page, human) {
+  const res = await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const el = Array.from(document.querySelectorAll('div, span, button')).find((n) => {
+          if (n.childElementCount > 1) return false;
+          const t = (n.innerText || '').trim();
+          if (t !== '预览视频') return false;
+          const r = n.getBoundingClientRect();
+          return r.width > 20 && r.height > 12 && r.height < 60;
+        });
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }),
+    { kind: 'button', step: 'dy_switch_video_preview_tab' },
+  );
+  if (res.ok) {
+    await human.pause(800, 1200, '切回视频预览');
+    await muteAndPauseMedia(page);
+  }
+  return res.ok;
+}
+
+/**
+ * Set Douyin 「保存权限」 (允许 / 不允许) via `<label data-checked>` pseudo-radios.
+ */
+async function setDouyinSavePermission(page, human, allow) {
+  const target = allow ? '允许' : '不允许';
+  const readState = () =>
+    page.evaluate(() => {
+      const titleEl = Array.from(document.querySelectorAll('div, span, label, p')).find(
+        (el) => el.childElementCount === 0 && (el.innerText || '').trim() === '保存权限' && el.getBoundingClientRect().height > 0,
+      );
+      if (!titleEl) return { found: false, selected: '', labels: [] };
+      let row = titleEl.parentElement;
+      for (let i = 0; i < 6 && row; i++) {
+        const t = row.innerText || '';
+        const r = row.getBoundingClientRect();
+        if (t.includes('允许') && t.includes('不允许') && r.height < 260) break;
+        row = row.parentElement;
+      }
+      if (!row) return { found: false, selected: '', labels: [] };
+      const labels = Array.from(row.querySelectorAll('label'))
+        .map((lb) => {
+          const inp = lb.querySelector('input');
+          const r = lb.getBoundingClientRect();
+          const text = (lb.innerText || '').trim();
+          const checked = lb.getAttribute('data-checked') === 'true' || Boolean(inp?.checked);
+          return { text, checked, x: r.left, y: r.top, width: r.width, height: r.height };
+        })
+        .filter((x) => (x.text === '允许' || x.text === '不允许') && x.width > 0 && x.height > 0);
+      return { found: labels.length > 0, selected: labels.find((l) => l.checked)?.text || '', labels };
+    });
+
+  const before = await readState();
+  if (!before.found || before.selected === target) {
+    return { found: before.found, target, selected: before.selected };
+  }
+  await human.clickWithScroll(
+    () => readState().then((st) => st.labels.find((l) => l.text === target) || null),
+    { kind: 'button', step: 'dy_save_permission' },
+  );
+  await human.pause(400, 650, `切换抖音保存权限为${target}`);
+  const after = await readState();
+  console.log(`DOUYIN_SAVE_PERMISSION: ${after.selected || 'unknown'} (target=${target})`);
+  return { found: true, target, selected: after.selected };
+}
+
+/**
+ * Search and attach background music in Douyin image mode (`--music <query>`).
+ */
+async function selectDouyinImageMusic(page, human, query) {
+  if (!query || query.toLowerCase() === 'none' || query === '不添加音乐') return;
+  const openDrawer = await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const el =
+          document.querySelector('.action-Q1y01k') ||
+          Array.from(document.querySelectorAll('div, span, button')).find(
+            (n) => n.childElementCount <= 1 && /^(选择音乐|修改音乐)$/.test((n.innerText || '').trim()) && n.getBoundingClientRect().height > 0 && n.getBoundingClientRect().height < 60,
+          );
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }),
+    { kind: 'button', step: 'dy_image_open_music' },
+  );
+  if (!openDrawer.ok) return;
+  await human.pause(1200, 1800, '打开抖音配乐抽屉');
+
+  const filled = await human.fillInput(
+    () =>
+      page.evaluate(() => {
+        const inp = Array.from(document.querySelectorAll('input')).find((i) => {
+          const r = i.getBoundingClientRect();
+          return r.width > 80 && r.height > 15 && /音乐|搜索|歌/.test(i.placeholder || '');
+        });
+        if (!inp) return null;
+        const r = inp.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }),
+    query,
+    { clearFirst: true, step: 'dy_image_search_music' },
+  );
+  if (!filled.ok) return;
+  await human.pressKey('Enter');
+  await human.pause(1800, 2400, `搜索抖音配乐 ${query}`);
+
+  const chosen = await page.evaluate(() => {
+    const box =
+      document.querySelector('.music-collection-container-cTsB7J') ||
+      document.querySelector('[class*="music-list"], [class*="music-search"]') ||
+      document.body;
+    const rows = Array.from(box.querySelectorAll('div')).filter((el) => {
+      const r = el.getBoundingClientRect();
+      const t = (el.innerText || '').trim();
+      return r.height >= 44 && r.height <= 98 && r.width > 220 && /\d{2}:\d{2}/.test(t) && t.length < 160;
+    });
+    const leaf = rows.filter((el) => !rows.some((o) => o !== el && el.contains(o)));
+    const mapped = leaf.slice(0, 8).map((el) => {
+      const r = el.getBoundingClientRect();
+      return { text: (el.innerText || '').replace(/\s+/g, ' ').trim(), x: r.left, y: r.top, width: r.width, height: r.height };
+    });
+    return mapped.find((s) => !/原声|DJ|搞笑|伤感|鬼畜|离别/.test(s.text)) || mapped[0] || null;
+  });
+  if (!chosen) return;
+  await human.moveTo(chosen.x + chosen.width / 2, chosen.y + chosen.height / 2);
+  await human.pause(500, 750);
+  const useBox = await page.evaluate((yTarget) => {
+    const b = Array.from(document.querySelectorAll('button, span, div')).find((el) => {
+      if (el.childElementCount > 1) return false;
+      const t = (el.innerText || '').trim();
+      const r = el.getBoundingClientRect();
+      return (t === '使用' || t === '使用音乐') && r.height > 14 && r.height < 55 && Math.abs(r.top + r.height / 2 - yTarget) < 55;
+    });
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  }, chosen.y + chosen.height / 2);
+  if (useBox) {
+    await human.clickBox(useBox, { kind: 'button' });
+    await human.pause(1000, 1500, '应用抖音配乐');
+    await muteAndPauseMedia(page);
+    console.log('DOUYIN_IMAGE_MUSIC_SET:', chosen.text);
+  }
 }
 
 async function uploadDouyinCovers(page, human, { vertical, horizontal }) {
@@ -141,6 +332,22 @@ async function uploadDouyinCovers(page, human, { vertical, horizontal }) {
       { kind: 'button', step: `dy_cover_tab_${tabText}` },
     );
     await human.pause(650, 1050, `切换${tabText}`);
+
+    // Dismiss optional 「使用此素材作为封面？」 -> 「直接编辑」 intermediate prompt
+    const directEditBox = await page.evaluate(() => {
+      const btn = Array.from(document.querySelectorAll('button, div, span')).find((el) => {
+        if (el.childElementCount > 1) return false;
+        const r = el.getBoundingClientRect();
+        return (el.innerText || '').trim() === '直接编辑' && r.width > 24 && r.height > 16;
+      });
+      if (!btn) return null;
+      const r = btn.getBoundingClientRect();
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    });
+    if (directEditBox) {
+      await human.clickBox(directEditBox, { kind: 'button' });
+      await human.pause(750, 1100, '点击直接编辑');
+    }
 
     const getUploadBtnBox = () =>
       page.evaluate(() => {
@@ -219,8 +426,24 @@ async function uploadDouyinCovers(page, human, { vertical, horizontal }) {
     return true;
   }
 
-  if (vertical) await uploadSingleSlot('设置竖封面', vertical);
-  if (horizontal) await uploadSingleSlot('设置横封面', horizontal);
+  const hasBothTabs = await page.evaluate(() => {
+    const texts = Array.from(document.querySelectorAll('div, span, button'))
+      .filter((n) => n.childElementCount === 0 && n.getBoundingClientRect().width > 0)
+      .map((n) => (n.textContent || '').trim());
+    return texts.includes('设置竖封面') && texts.includes('设置横封面');
+  });
+
+  if (hasBothTabs) {
+    if (vertical) await uploadSingleSlot('设置竖封面', vertical);
+    if (horizontal) await uploadSingleSlot('设置横封面', horizontal);
+  } else {
+    // Independent single-slot modal (landscape videos): finish first slot, then open second card separately
+    if (firstSlotKeyword === '竖封面' && vertical) {
+      await uploadSingleSlot('设置竖封面', vertical);
+    } else if (firstSlotKeyword === '横封面' && horizontal) {
+      await uploadSingleSlot('设置横封面', horizontal);
+    }
+  }
 
   // Confirm cover modal with 「完成」
   const readCoverModalState = () =>
@@ -395,7 +618,24 @@ async function uploadDouyinCovers(page, human, { vertical, horizontal }) {
     }
   }
   if (uploadedSlots.length) {
-    console.log('DOUYIN_COVER_SET:', JSON.stringify({ slots: uploadedSlots, closed }));
+    console.log('DOUYIN_COVER_SET:', JSON.stringify({ slots: uploadedSlots, closed, dualTab: hasBothTabs }));
+  }
+
+  // In independent single-slot mode, open and upload the second cover card if provided
+  if (!hasBothTabs && closed) {
+    const secondNeeded = firstSlotKeyword === '竖封面' ? horizontal : vertical;
+    if (secondNeeded) {
+      const secondRes = await uploadDouyinCovers(page, human, {
+        vertical: firstSlotKeyword === '横封面' ? vertical : null,
+        horizontal: firstSlotKeyword === '竖封面' ? horizontal : null,
+      });
+      if (secondRes?.slots?.length) uploadedSlots.push(...secondRes.slots);
+      return {
+        ok: uploadedSlots.length > 0 && Boolean(secondRes?.ok),
+        slots: uploadedSlots,
+        reason: secondRes?.reason || null,
+      };
+    }
   }
   return {
     ok: uploadedSlots.length > 0 && closed,
@@ -444,6 +684,7 @@ async function pickDouyinTopicSuggestion(page, human, keyword) {
 
     let best = null;
     let bestScore = 0;
+    const allowActivityTags = Boolean(job.activity);
     for (const item of candidates) {
       const clean = cleanSuggestLabel(item.text);
       if (!clean) continue;
@@ -454,6 +695,9 @@ async function pickDouyinTopicSuggestion(page, human, keyword) {
         if (cLower.includes(kwLower.slice(0, Math.min(4, kwLower.length))) && kwLower.length >= 2) {
           score = 220;
         }
+      }
+      if (!allowActivityTags && /活动|任务|激励|有奖|挑战赛|征集/.test(item.text) && score > 0) {
+        score = Math.max(10, score - 260);
       }
       if (score > bestScore) {
         bestScore = score;
@@ -893,15 +1137,19 @@ const human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag
 let handoffForUser = false;
 
 try {
-  console.log('Navigating Douyin upload...');
+  const uploadEntryUrl = isImageMode
+    ? 'https://creator.douyin.com/creator-micro/content/upload?default-tab=3&enter_from=publish'
+    : 'https://creator.douyin.com/creator-micro/content/upload';
+  console.log(`Navigating Douyin upload (${isImageMode ? 'image' : 'video'})...`);
   await page
-    .goto('https://creator.douyin.com/creator-micro/content/upload', {
+    .goto(uploadEntryUrl, {
       waitUntil: 'domcontentloaded',
       timeout: 60000,
     })
     .catch((e) => console.warn('[dy] goto note:', String(e?.message || e).slice(0, 140)));
   await suppressNativeFileDialog(page);
   await human.pause(2400, 4200, '上传页加载');
+  await dismissDouyinNoticeBubble(page, human);
 
   const audit = await runRuntimeFingerprintProbe(page, { platform: 'douyin', profileId: job.profileId });
   telemetry.setFingerprintAudit(audit);
@@ -916,8 +1164,44 @@ try {
     throw new Error('NEED_LOGIN_DOUYIN');
   }
 
-  await uploadDouyinVideoWithRetry(page, human, videoPath);
-  await human.pause(2200, 3800, '上传处理');
+  if (isImageMode) {
+    await guardDouyinStash(page, human, job.replaceStash === true);
+    let hasImgInput = await page.evaluate(() =>
+      Array.from(document.querySelectorAll('input[type="file"]')).some((i) => (i.accept || '').includes('image')),
+    );
+    if (!hasImgInput) {
+      await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const tab = Array.from(document.querySelectorAll('div, span, button')).find(
+              (el) => el.childElementCount <= 1 && (el.innerText || '').trim() === '发布图文' && el.getBoundingClientRect().width > 20,
+            );
+            if (!tab) return null;
+            const r = tab.getBoundingClientRect();
+            return { x: r.left, y: r.top, width: r.width, height: r.height };
+          }),
+        { kind: 'button', step: 'dy_switch_image_tab' },
+      );
+      await human.pause(1500, 2200, '切换发布图文Tab');
+    }
+    await human.attachFiles({
+      files: imagePaths,
+      readOnlyInputSelectors: ['input[type="file"][accept*="image"]', 'input[type="file"]'],
+      step: 'dy_upload_images',
+    });
+    console.log(`[dy] 已注入 ${imagePaths.length} 张图文图片，等待编辑页就绪...`);
+    for (let w = 0; w < 30; w++) {
+      const ready = await page.evaluate(() => Boolean(document.querySelector('input[placeholder*="作品标题"]'))).catch(() => false);
+      if (ready) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+    await muteAndPauseMedia(page);
+    await human.pause(1800, 3000, '图文编辑页就绪');
+  } else {
+    await uploadDouyinVideoWithRetry(page, human, videoPath);
+    await muteAndPauseMedia(page);
+    await human.pause(2200, 3800, '上传处理');
+  }
 
   // 1) Humanized title fill (zero prototype value setter)
   await human.fillInput(
@@ -949,8 +1233,13 @@ try {
   await human.pause(450, 900);
 
   if (bodyText) {
-    await human.insertText(bodyText);
-    if (topics.length) await human.pressKey('Enter');
+    // Line-by-line insertText + Enter prevents Douyin editor from injecting stray leading '*' on multiline paste
+    const lines = bodyText.split(/\r?\n/);
+    for (let li = 0; li < lines.length; li++) {
+      if (lines[li]) await human.insertText(lines[li]);
+      if (li < lines.length - 1 || topics.length) await human.pressKey('Enter');
+      await human.pause(70, 130);
+    }
     await human.pause(400, 800, '正文后');
   }
 
@@ -1049,7 +1338,7 @@ try {
     }
   }
 
-  if (coverVertical || coverHorizontal) {
+  if (!isImageMode && (coverVertical || coverHorizontal)) {
     try {
       const coverRes = await uploadDouyinCovers(page, human, { vertical: coverVertical, horizontal: coverHorizontal });
       if (!coverRes?.ok && !coverRes?.skipped) {
@@ -1061,6 +1350,7 @@ try {
           recommendation: '请在保留打开的抖音发布页中手动检查并补传自定义封面',
         });
       }
+      await ensureDouyinVideoPreviewTab(page, human);
     } catch (e) {
       const msg = String(e?.message || e).slice(0, 140);
       console.warn('[dy] 自定义封面设置 note:', msg);
@@ -1071,6 +1361,22 @@ try {
         message: `抖音自定义封面设置发生异常：${msg}`,
         recommendation: '请在保留打开的抖音发布页中手动检查并补传自定义封面',
       });
+    }
+  }
+
+  if (isImageMode && musicQuery) {
+    try {
+      await selectDouyinImageMusic(page, human, musicQuery);
+    } catch (e) {
+      console.warn('[dy] 图文配乐 note:', String(e?.message || e).slice(0, 120));
+    }
+  }
+
+  if (allowDownload !== null) {
+    try {
+      await setDouyinSavePermission(page, human, allowDownload);
+    } catch (e) {
+      console.warn('[dy] 保存权限设置 note:', String(e?.message || e).slice(0, 120));
     }
   }
 

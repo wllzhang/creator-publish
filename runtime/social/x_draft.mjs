@@ -22,6 +22,13 @@ import {
   normalizeTopics,
   suppressNativeFileDialog,
 } from '../lib/ego_dom.mjs';
+import { muteAndPauseMedia } from '../lib/media_hygiene.mjs';
+import {
+  calcUploadTimeoutMs,
+  isDurationMatch,
+  probeVideoMeta,
+  validateScheduleForPlatform,
+} from '../lib/preflight.mjs';
 
 const { job } = loadJob();
 const mode = job.mode || 'ready';
@@ -34,6 +41,14 @@ const rawImages = Array.isArray(job.images) ? job.images : [];
 const allImages = rawImages.map((p) => abs(p)).filter(Boolean);
 const images = allImages.slice(0, 4);
 const shotDir = resolveShotDir(job);
+const coverPath =
+  (job.cover && fs.existsSync(abs(job.cover).replace(/\//g, path.sep)) && abs(job.cover)) ||
+  (job.coverHorizontal && fs.existsSync(abs(job.coverHorizontal).replace(/\//g, path.sep)) && abs(job.coverHorizontal)) ||
+  (job.coverVertical && fs.existsSync(abs(job.coverVertical).replace(/\//g, path.sep)) && abs(job.coverVertical)) ||
+  null;
+const schedCheck = job.scheduleTime ? validateScheduleForPlatform('x', job.scheduleTime, { skipWindowCheck: true }) : null;
+const schedule = schedCheck?.schedule || null;
+const useMediaStudio = Boolean(videoPath && (job.xStudio === true || coverPath || schedule));
 
 if (videoPath && !fs.existsSync(videoPath.replace(/\//g, path.sep))) {
   throw new Error(`X_VIDEO_NOT_FOUND: ${videoPath}`);
@@ -275,6 +290,364 @@ async function clickComposerCloseAndSave(page, human) {
   throw new Error('X_SAVE_CONFIRM_NOT_FOUND');
 }
 
+/**
+ * X Media Studio video pipeline (`https://studio.x.com/library`):
+ * - Uploads video via file chooser on 「上传媒体 / Upload media」
+ * - Locks exact `media_key` via `/1/library/list.json` (`!tweeted` + filename + duration)
+ * - Detects `MetadataUnavailable` (10-bit HEVC + PCM / >25Mbps / tmcd .mov) with clear guidance
+ * - Sets media title (<=70) and two-step orientation-matched custom thumbnail (`更改缩略图` -> `a:text-is("上传")`)
+ * - Verifies `pbs.twimg.com/media/...` via `/1/library/get.json`
+ * - Navigates to `/library/<mediaKey>/compose`, optionally fills tweet text and frontend schedule popover
+ * - STRICT SAFETY GATE: NEVER clicks `button.tweetbtn` (「帖子」 or 「完成」)!
+ */
+async function runXMediaStudioFlow(page, human) {
+  await page.goto('https://studio.x.com/library', { waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
+  await suppressNativeFileDialog(page);
+  await human.pause(2400, 3800, 'X Media Studio加载');
+
+  const audit = await runRuntimeFingerprintProbe(page, { platform: 'x', profileId: job.profileId });
+  telemetry.setFingerprintAudit(audit);
+  telemetry.assertSafeToProceed({ allowRisk: job.allowFingerprintRisk, resultFile: job.resultFile });
+
+  const pre = await page.evaluate(() => {
+    const t = (document.body?.innerText || '').replace(/\s+/g, ' ');
+    return {
+      url: location.href,
+      hasUploadBtn: t.includes('上传媒体') || t.includes('Upload media'),
+      needLogin:
+        location.href.includes('/login') ||
+        location.href.includes('/flow/login') ||
+        t.includes('登录 X') ||
+        t.includes('Sign in to X'),
+    };
+  });
+  if (pre.needLogin || !pre.hasUploadBtn) {
+    console.log('NEED_LOGIN_X_MEDIA_STUDIO', pre.url);
+    handoffForUser = true;
+    telemetry.emitReport({ status: 'need_login', url: pre.url, draftBackedUp: false, resultFile: job.resultFile });
+    throw new Error('NEED_LOGIN_X');
+  }
+
+  let videoMeta = null;
+  try {
+    videoMeta = probeVideoMeta(videoPath);
+  } catch {
+    videoMeta = { durationSec: 0, sizeBytes: fs.statSync(videoPath.replace(/\//g, path.sep)).size };
+  }
+  const fileName = path.basename(videoPath);
+  const mediaTitle = String(job.title || path.parse(fileName).name).trim().slice(0, 70);
+
+  const uploadBtnBox = await page.evaluate(() => {
+    const btn = Array.from(document.querySelectorAll('button')).find(
+      (b) => /^(上传媒体|Upload media)$/i.test((b.innerText || '').trim()) && b.getBoundingClientRect().width > 20,
+    );
+    if (!btn) return null;
+    const r = btn.getBoundingClientRect();
+    return { x: r.left, y: r.top, width: r.width, height: r.height };
+  });
+  if (!uploadBtnBox) throw new Error('X_STUDIO_UPLOAD_BUTTON_NOT_FOUND');
+
+  const chooserPromise = page.waitForFileChooser({ timeout: 12_000 });
+  await human.clickBox(uploadBtnBox, { kind: 'button' });
+  const chooser = await chooserPromise;
+  await chooser.setFiles(videoPath);
+  console.log('[x-studio] 视频已注入 Media Studio，等待上传处理完成...');
+  await human.pause(1800, 2600);
+  await muteAndPauseMedia(page);
+
+  const uploadTimeoutMs = Number(job.uploadTimeoutMs || calcUploadTimeoutMs(videoMeta.sizeBytes, 180_000, 600_000));
+  const waitStart = Date.now();
+  let itemReady = false;
+  while (Date.now() - waitStart < uploadTimeoutMs) {
+    const st = await page.evaluate((fn) => {
+      const t = (document.body?.innerText || '').replace(/\s+/g, ' ');
+      const idx = t.indexOf(fn);
+      const win = idx >= 0 ? t.slice(Math.max(0, idx - 60), idx + 120) : t.slice(0, 260);
+      const uploading = /正在载入|正在上传|正在处理|处理中|Uploading|Processing|\d+%/.test(win);
+      return { found: idx >= 0, uploading };
+    }, fileName);
+    if (st.found && !st.uploading) {
+      itemReady = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+  if (!itemReady) throw new Error(`X_STUDIO_UPLOAD_TIMEOUT: ${fileName}`);
+
+  // Match exact media_key via /1/library/list.json (!tweeted + filename + duration)
+  const apiMatch = await page.evaluate(
+    async ({ fn, expDur }) => {
+      const csrf = (document.cookie.match(/(?:^|;\s*)ct0=([^;]+)/) || [])[1] || '';
+      const uid = (document.cookie.match(/(?:^|;\s*)twid=u%3D(\d+)/) || [])[1] || '';
+      const res = await fetch(`/1/library/list.json?user_id=${uid}&count=10`, {
+        credentials: 'include',
+        headers: {
+          'x-csrf-token': csrf,
+          'x-twitter-active-user': 'yes',
+          'x-twitter-auth-type': 'OAuth2Session',
+        },
+      });
+      if (!res.ok) return { ok: false, status: res.status };
+      const parsed = await res.json().catch(() => null);
+      const rows = (parsed?.results || []).map((item) => ({
+        mediaKey: item?.media_key || null,
+        filename: item?.metadata?.filename || item?.metadata?.name || '',
+        title: item?.metadata?.title || '',
+        tweeted: Boolean(item?.metadata?.tweeted),
+        durSec: Number(item?.content?.duration || 0) > 0 ? Number((Number(item.content.duration) / 1000).toFixed(2)) : null,
+      }));
+      const durOk = (d) => {
+        if (!expDur || !d) return true;
+        return Math.abs(d - expDur) <= Math.max(4, expDur * 0.1);
+      };
+      const picked =
+        rows.find((r) => r.mediaKey && !r.tweeted && r.filename === fn && durOk(r.durSec)) ||
+        rows.find((r) => r.mediaKey && r.filename === fn && durOk(r.durSec)) ||
+        rows.find((r) => r.mediaKey && !r.tweeted && durOk(r.durSec) && !r.title) ||
+        null;
+      return { ok: Boolean(picked), picked };
+    },
+    { fn: fileName, expDur: Number(videoMeta.durationSec || 0) },
+  );
+
+  const mediaKey = apiMatch?.picked?.mediaKey;
+  if (!mediaKey) throw new Error(`X_STUDIO_MEDIA_KEY_NOT_FOUND: ${fileName}`);
+
+  await page.goto(`https://studio.x.com/library/${mediaKey}/edit`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  await human.pause(1800, 2600, '进入媒体详情页');
+  await muteAndPauseMedia(page);
+
+  // Fill media title (<=70)
+  await human.fillInput(
+    () =>
+      page.evaluate(() => {
+        const inp = document.querySelector('input[name="media.metadata.title"]');
+        if (!inp) return null;
+        const r = inp.getBoundingClientRect();
+        return r.width > 20 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+      }),
+    mediaTitle,
+    { clearFirst: true, step: 'x_studio_media_title' },
+  );
+  await human.pressKey('Tab');
+  await human.pause(450, 750);
+
+  // Check for MetadataUnavailable before attempting custom thumbnail
+  const preStatus = await page.evaluate(async (mk) => {
+    try {
+      const csrf = (document.cookie.match(/(?:^|;\s*)ct0=([^;]+)/) || [])[1] || '';
+      const uid = (document.cookie.match(/(?:^|;\s*)twid=u%3D(\d+)/) || [])[1] || '';
+      const res = await fetch(`/1/library/get.json?user_id=${uid}&media_key=${mk}`, {
+        credentials: 'include',
+        headers: { 'x-csrf-token': csrf, 'x-twitter-active-user': 'yes', 'x-twitter-auth-type': 'OAuth2Session' },
+      });
+      if (!res.ok) return null;
+      const j = await res.json();
+      return { statusCode: j?.result?.status?.code || null, hasContent: Boolean(j?.result?.content) };
+    } catch {
+      return null;
+    }
+  }, mediaKey);
+
+  if (preStatus?.statusCode === 'MetadataUnavailable' && !preStatus.hasContent) {
+    throw new Error(
+      `X_STUDIO_METADATA_UNAVAILABLE (mediaKey=${mediaKey}): 建议仅为 X 用 h264_nvenc(yuv420p/bt709, -maxrate 20M) + AAC-LC + -dn -write_tmcd 0 + -movflags +faststart 转标准 MP4 重传`,
+    );
+  }
+
+  // Two-step custom thumbnail upload: 「更改缩略图」 -> waitForFileChooser + 「上传」 link
+  if (coverPath) {
+    const openThumb = await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const btn = Array.from(document.querySelectorAll('button')).find(
+            (b) => /更改缩略图|Change thumbnail/i.test((b.innerText || '').trim()) && b.getBoundingClientRect().width > 20,
+          );
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      { kind: 'button', step: 'x_studio_open_thumb' },
+    );
+    if (openThumb.ok) {
+      await human.pause(900, 1400);
+      const uploadLinkBox = await page.evaluate(() => {
+        const a = Array.from(document.querySelectorAll('a, button')).find(
+          (el) => /^(上传|Upload)$/i.test((el.innerText || '').trim()) && el.getBoundingClientRect().width > 12,
+        );
+        if (!a) return null;
+        const r = a.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      });
+      if (uploadLinkBox) {
+        const thumbChooserPromise = page.waitForFileChooser({ timeout: 10_000 });
+        await human.clickBox(uploadLinkBox, { kind: 'button' });
+        const thumbChooser = await thumbChooserPromise;
+        await thumbChooser.setFiles(coverPath);
+        await human.pause(4500, 5800, '等待自定义缩略图上传落盘');
+      }
+    }
+  }
+
+  // Click 「保存 / Save」 if enabled on edit page
+  await human.clickWithScroll(
+    () =>
+      page.evaluate(() => {
+        const btn = Array.from(document.querySelectorAll('button')).find(
+          (b) => /^(保存|Save)$/i.test((b.innerText || '').trim()) && !b.disabled && b.getBoundingClientRect().height > 0,
+        );
+        if (!btn) return null;
+        const r = btn.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      }),
+    { kind: 'button', step: 'x_studio_save_meta' },
+  );
+  await human.pause(2000, 2800);
+
+  // Verify persisted metadata & thumbnail via /1/library/get.json
+  const apiVerify = await page.evaluate(async (mk) => {
+    const csrf = (document.cookie.match(/(?:^|;\s*)ct0=([^;]+)/) || [])[1] || '';
+    const uid = (document.cookie.match(/(?:^|;\s*)twid=u%3D(\d+)/) || [])[1] || '';
+    const res = await fetch(`/1/library/get.json?user_id=${uid}&media_key=${mk}`, {
+      credentials: 'include',
+      headers: { 'x-csrf-token': csrf, 'x-twitter-active-user': 'yes', 'x-twitter-auth-type': 'OAuth2Session' },
+    });
+    const text = await res.text();
+    const parsed = (() => { try { return JSON.parse(text); } catch { return null; } })();
+    const meta = parsed?.result?.metadata || parsed?.metadata || null;
+    const content = parsed?.result?.content || parsed?.content || null;
+    const durMs = Number(content?.duration || 0);
+    return {
+      status: res.status,
+      title: meta?.title || null,
+      durSec: durMs > 0 ? Number((durMs / 1000).toFixed(2)) : null,
+      hasCustomThumb: /https:\/\/pbs\.twimg\.com\/media\//.test(text),
+    };
+  }, mediaKey);
+  if (apiVerify?.durSec && videoMeta.durationSec && !isDurationMatch(apiVerify.durSec, videoMeta.durationSec)) {
+    throw new Error(`X_STUDIO_DURATION_MISMATCH: actual=${apiVerify.durSec}s expected=${videoMeta.durationSec}s`);
+  }
+
+  // Open compose page `/library/<mediaKey>/compose` (NEVER click button.tweetbtn!)
+  const composeUrl = `https://studio.x.com/library/${mediaKey}/compose`;
+  await page.goto(composeUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+  await human.pause(2000, 3000, '进入X Media Studio撰写页');
+  await muteAndPauseMedia(page);
+
+  if (job.body) {
+    await human.fillInput(
+      () =>
+        page.evaluate(() => {
+          const ta = document.querySelector('textarea');
+          if (!ta) return null;
+          const r = ta.getBoundingClientRect();
+          return r.width > 40 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+        }),
+      postText,
+      { clearFirst: false, step: 'x_studio_tweet_text' },
+    );
+    await human.pause(400, 700);
+  }
+
+  // Optional schedule popover prefill (12h AM/PM); clicks ONLY popover 「保存」 next to 「清除」, NEVER button.tweetbtn!
+  if (schedule) {
+    const openedSched = await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const btn =
+            document.querySelector('button.iOWTLxsI') ||
+            Array.from(document.querySelectorAll('button')).find(
+              (b) => /定时发送排期|Schedule/i.test((b.innerText || '').trim()) && b.getBoundingClientRect().width > 20,
+            );
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      { kind: 'button', step: 'x_studio_open_schedule' },
+    );
+    if (openedSched.ok) {
+      await human.pause(600, 950);
+      await page.evaluate(
+        ({ targetYear, targetMonthIdx }) => {
+          const picker = document.querySelector('.DatePicker');
+          if (!picker) return;
+          const sels = Array.from(picker.querySelectorAll('select'));
+          const yearSel = sels.find((s) => Array.from(s.options).some((o) => o.value === String(targetYear)));
+          if (yearSel && yearSel.value !== String(targetYear)) {
+            yearSel.value = String(targetYear);
+            yearSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          const monthSel = sels.find((s) => s !== yearSel && Array.from(s.options).some((o) => o.value === String(targetMonthIdx)));
+          if (monthSel && monthSel.value !== String(targetMonthIdx)) {
+            monthSel.value = String(targetMonthIdx);
+            monthSel.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+        },
+        { targetYear: schedule.year, targetMonthIdx: schedule.month - 1 },
+      );
+      await human.pause(350, 550);
+      await human.clickWithScroll(
+        () =>
+          page.evaluate((targetDay) => {
+            const body = document.querySelector('.Calendar-body');
+            if (!body) return null;
+            const cell = Array.from(body.querySelectorAll('td, button')).find((el) => {
+              if ((el.innerText || '').trim() !== String(targetDay)) return false;
+              const cls = `${el.className || ''} ${el.parentElement?.className || ''}`;
+              return !el.disabled && !/disabled|outside|adjacent|other/i.test(cls);
+            });
+            if (!cell) return null;
+            const r = cell.getBoundingClientRect();
+            return r.width > 10 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }, schedule.day),
+        { kind: 'button', step: 'x_studio_pick_day' },
+      );
+      await human.pause(350, 550);
+      await human.fillInput(
+        () =>
+          page.evaluate(() => {
+            const inp = document.querySelector('input.KwmPsjZt, .DatePicker input[type="text"]');
+            if (!inp) return null;
+            const r = inp.getBoundingClientRect();
+            return r.width > 20 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        schedule.time12,
+        { clearFirst: true, step: 'x_studio_schedule_time12' },
+      );
+      await human.pressKey('Enter');
+      await human.pause(450, 700);
+      // Strictly click ONLY popover internal 「保存」 adjacent to 「清除」 (0 network submit, NEVER button.tweetbtn!)
+      await human.clickWithScroll(
+        () =>
+          page.evaluate(() => {
+            const btn = Array.from(document.querySelectorAll('button')).find(
+              (b) =>
+                !b.classList.contains('tweetbtn') &&
+                /^(保存|Save)$/i.test((b.innerText || '').trim()) &&
+                /清除|Clear/i.test(b.parentElement?.innerText || '') &&
+                !b.disabled,
+            );
+            if (!btn) return null;
+            const r = btn.getBoundingClientRect();
+            return r.width > 16 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+          }),
+        { kind: 'button', step: 'x_studio_save_schedule_popover' },
+      );
+      await human.pause(550, 850);
+    }
+  }
+
+  await safeShot(page, path.join(shotDir, 'x_studio_ready_open.png'));
+  console.log('X_MEDIA_STUDIO_READY_OPEN:', JSON.stringify({ mediaKey, hasCustomThumb: apiVerify?.hasCustomThumb }));
+  telemetry.emitReport({
+    status: 'ready_open',
+    url: await page.url(),
+    draftBackedUp: false,
+    resultFile: job.resultFile,
+    extra: { mediaKey, mediaStudio: true, hasCustomThumb: Boolean(apiVerify?.hasCustomThumb) },
+  });
+}
+
 const spaceCtx = await openPublishTab({
   spaceName: job.spaceName,
   spaceId: job.spaceId,
@@ -296,6 +669,9 @@ const human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag
 let handoffForUser = false;
 
 try {
+  if (useMediaStudio) {
+    await runXMediaStudioFlow(page, human);
+  } else {
   const before = await inspectDraftList(page, 'x');
   await page.goto('https://x.com/compose/post', { waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {});
   await suppressNativeFileDialog(page);
@@ -352,6 +728,7 @@ try {
     resultFile: job.resultFile,
   });
   if (!verified) throw new Error('X_DRAFT_UNCONFIRMED');
+  }
 } finally {
   await finalizePublishTab({
     task,

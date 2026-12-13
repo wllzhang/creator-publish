@@ -2,7 +2,7 @@
 
 ```yaml
 id: douyin
-capabilities: [video_mp4]
+capabilities: [video_mp4, image_carousel]
 via: ego
 default_mode: ready
 allowed_modes: [ready, draft]
@@ -14,9 +14,12 @@ allowed_modes: [ready, draft]
 |---|---|---|
 | replace-stash | no | Explicitly allow discarding an existing suspended draft on the first upload attempt. Retries preserve the stash. |
 | profileId | yes | ego profile |
-| video | yes | absolute path to mp4 |
-| title | yes | title（上限 30 字，超出自动截断保护） |
-| cover / cover-vertical / cover-horizontal | no | 自定义封面（支持「竖封面3:4」+「横封面4:3」双槽位；单传 `--cover` 按图片宽高自动匹配竖/横槽位） |
+| video | conditional | absolute path to mp4（视频模式必填；与 `images` 二选一） |
+| images | conditional | comma-separated absolute image paths（原生图文模式 `upload?default-tab=3`，最多 18 张，禁 `.gif`） |
+| title | yes | title（视频上限 30 字、图文上限 20 字，emoji 计 2 字，超出自动保护） |
+| cover / cover-vertical / cover-horizontal | no | 自定义封面（支持「竖封面3:4」+「横封面4:3」双槽位，自动适配竖屏联合双 Tab 与横屏独立单槽弹窗及「直接编辑」提示） |
+| allow-download | no | boolean flag（`true`/`false`，设置「发布设置 → 保存权限」允许或不允许下载） |
+| music | no | 图文模式背景音乐搜索词（打开右侧配乐抽屉搜纯音乐并点击「使用」） |
 | topics | no | topic/hashtag list（抖音单条最多支持 5 个 `#话题`，超出会自动截断前 5 个以避免编辑器粘连） |
 | body | no | optional description placed before topics |
 | hotspot / activity | no | optional explicit hotspot / official activity keyword(s); defaults to auto-derived keywords from `topics` + `title` |

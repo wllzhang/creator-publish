@@ -72,6 +72,7 @@ node reach/cli.mjs check [channel]
 
 ```text
 node runtime/run.mjs --platform <id> [profileId + platform fields] [--mode ready|draft|submit] [--space-name <name>] [--human-preset default|careful]
+node runtime/run.mjs --preflight --platform <id> [--platforms a,b,c] [--title ...] [--video <abs> | --images <a,b>] [--schedule-time "YYYY-MM-DD HH:mm"]
 node runtime/run.mjs --audit-fingerprint --profile-id "<id>" [--online] [--result-file <path>]
 ```
 
@@ -85,6 +86,8 @@ node runtime/run.mjs --audit-fingerprint --profile-id "<id>" [--online] [--resul
 | `audit-fingerprint` / `allow-fingerprint-risk` | `--audit-fingerprint [--online]` runs static + live Ego fingerprint & `isTrusted` audit. Every publish run runs a pre-flight fingerprint probe, blocks on `CRITICAL` (unless `--allow-fingerprint-risk`), and emits `CREATOR_PUBLISH_REPORT=<json>` with all findings & behavioral fallbacks |
 | `hotspot` / `activity` / `no-auto-hotspot` | Social platforms auto-associate platform hotspot/trending suggestions/activities from `topics` + `title`; pass `--hotspot`/`--activity` to override or `--no-auto-hotspot` to disable |
 | `ai-generated` | Social platforms (`douyin` / `xiaohongshu` / `weixin_channels` / `bilibili` / `youtube`): pass `--ai-generated` to select AI-content disclosure (default `false`); `kdp_ebook` uses `yes` \| `no` |
+| `preflight` / `dry-run` | Zero-browser pre-flight validation: checks platform weighted title limits, strict schedule windows/steps, rotation-aware `ffprobe` metadata, 5-point `cropdetect` black-bar mismatch (use `--allow-black-bars` to override), and codec compatibility warnings |
+| `allow-download` / `music` / `x-studio` | Optional social extras: Douyin save permission (`--allow-download true\|false`), Douyin/WeChat Channels image-mode BGM (`--music <query\|none>`), X Media Studio video mode (`--x-studio`, auto-enabled when `--video` is paired with `--cover` or `--schedule-time`) |
 | `shot-dir` / `result-file` | Optional directory for proof screenshots / JSON path for structured `CREATOR_PUBLISH_REPORT` |
 | `keep-open` | Automatically `true` in `ready` mode; optional in `draft` mode to keep the tab open |
 
@@ -92,11 +95,11 @@ Fields per platform: [`platforms/`](platforms/). Summary:
 
 | platform | fields |
 |---|---|
-| `douyin` | `video`, `title`, optional `topics`, `cover`, `body`, `ai-generated` |
-| `bilibili` | `video`, `title`, optional `topics`, `cover`, `body`, `partition`, `ai-generated` |
-| `weixin_channels` | `video`, `title`, optional `topics`, `cover`, `body`, `ai-generated` |
-| `xiaohongshu` | `images` (file list) OR `video` (+ optional `cover`), `title`, optional `body`/`body-file`, `topics`, `ai-generated` |
-| `x` | `body`/`body-file` or `title`, optional `images` (≤4) OR `video`, `topics` (`draft` only) |
+| `douyin` | `video` OR `images` (≤18, native graphic mode), `title` (≤30 video / ≤20 image, emoji=2), optional `topics`, `cover`/`cover-vertical`/`cover-horizontal`, `body`, `music`, `allow-download`, `ai-generated` |
+| `bilibili` | `video`, `title`, optional `topics`, `cover`/`cover-horizontal`, `body`, `partition`, `ai-generated` |
+| `weixin_channels` | `video` OR `images` (≤18, `finderNewLifeCreate`), `title` (≤16 short / ≤22 image), optional `topics`, `cover`/`cover-vertical`/`cover-horizontal`, `body`, `music`, `ai-generated` |
+| `xiaohongshu` | `images` (≤18) OR `video` (+ optional `cover` + `cover-crop`), `title` (weighted ≤20), optional `body`/`body-file`, `topics`, `ai-generated` |
+| `x` | `body`/`body-file` or `title`, optional `images` (≤4) OR `video` (auto Media Studio with `--x-studio` / `--cover` / `--schedule-time`), `topics` (`ready`/`draft` only) |
 | `youtube` | `video`, `title`, optional `body`/`body-file`, `topics`, `cover`, `ai-generated` (`draft` only) |
 | `wechat_mp` | `api-env`, `title`, `html`/`html-file`, `cover`, optional `body-images`, `profile-id` (optional Ego original declaration & comment check), `no-original`, `no-comment`, `only-fans-comment`; default `need_open_comment=1`; egress resolves via `--egress` / env / `api-env` (`WECHAT_MP_EGRESS_IP`), bypassing VPN |
 | `fanqie_short` | `title`, `body`/`body-file`, optional `cover`, `category`, `trial` (default `75`) |

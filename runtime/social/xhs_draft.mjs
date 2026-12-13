@@ -28,6 +28,7 @@ import {
   suppressNativeFileDialog,
 } from '../lib/ego_dom.mjs';
 import { declareXhsAiGenerated } from '../lib/ai_declare.mjs';
+import { muteAndPauseMedia } from '../lib/media_hygiene.mjs';
 
 const { job } = loadJob();
 const mode = job.mode || 'ready';
@@ -176,19 +177,35 @@ async function uploadVideoAndWait(fileAbs) {
   const timeoutMs = Number(job.uploadTimeoutMs || process.env.XHS_UPLOAD_TIMEOUT_MS || 360_000);
   const startMs = Date.now();
   let settledTicks = 0;
+  let stuckZeroTicks = 0;
   let tick = 0;
   let formReady = false;
   while (Date.now() - startMs < timeoutMs) {
+    await muteAndPauseMedia(page);
     const st = await page.evaluate(() => {
       const titleInp = document.querySelector('input[placeholder*="填写标题"]');
       const body = (document.body?.innerText || '').replace(/\s+/g, ' ');
-      const uploading = /正在上传|上传中|转码中|解析中|视频处理中/.test(body);
-      return { hasTitle: !!titleInp, uploading };
+      const idx = body.indexOf('视频文件');
+      const vidSec = idx >= 0 ? body.slice(idx, idx + 240) : body.slice(0, 280);
+      const hasEmptyPrompt = body.includes('暂未上传视频') || body.includes('拖拽或点击上传');
+      const uploading =
+        /正在上传|上传中|取消上传|转码中|解析中|视频处理中|已上传\s*\d+%/.test(vidSec) ||
+        body.includes('取消上传') ||
+        /正在上传|上传中|转码中|解析中|视频处理中/.test(body);
+      const hasDoneSignal =
+        /重新上传|替换视频|上传成功|检测为高清视频|高清视频/.test(vidSec) ||
+        body.includes('检测为高清视频') ||
+        body.includes('替换视频');
+      const validVideo = Array.from(document.querySelectorAll('video')).some(
+        (v) => Number.isFinite(v.duration) && v.duration > 0.5,
+      );
+      const stuckZero = /\b0%/.test(vidSec) || hasEmptyPrompt;
+      return { hasTitle: !!titleInp, hasEmptyPrompt, uploading, hasDoneSignal, validVideo, stuckZero };
     });
-    if (tick % 4 === 0 || (st.hasTitle && !st.uploading)) {
+    if (tick % 4 === 0 || (st.hasTitle && !st.uploading && (st.hasDoneSignal || st.validVideo))) {
       console.log('[xhs] upload wait', Math.round((Date.now() - startMs) / 1000) + 's', JSON.stringify(st));
     }
-    if (st.hasTitle && !st.uploading) {
+    if (st.hasTitle && !st.hasEmptyPrompt && !st.uploading && (st.hasDoneSignal || st.validVideo)) {
       settledTicks++;
       if (settledTicks >= 2) {
         formReady = true;
@@ -197,10 +214,21 @@ async function uploadVideoAndWait(fileAbs) {
     } else {
       settledTicks = 0;
     }
+    if (st.stuckZero && Date.now() - startMs > 45_000) {
+      stuckZeroTicks++;
+      if (stuckZeroTicks >= 3) {
+        throw new Error(
+          'XHS_VIDEO_STUCK_AT_ZERO: 小红书上传超过 45 秒仍停在 0% 或空槽（若为 10-bit HEVC .mov，建议仅对小红书用 h264_nvenc 转 8-bit H.264 + AAC MP4 重试）',
+        );
+      }
+    } else {
+      stuckZeroTicks = 0;
+    }
     tick++;
     await new Promise((r) => setTimeout(r, 2000));
   }
   if (!formReady) throw new Error('XHS_VIDEO_UPLOAD_TIMEOUT');
+  await muteAndPauseMedia(page);
   await human.pause(1800, 3200, '视频表单就绪');
   await dismissPopups();
 }
@@ -235,7 +263,22 @@ async function uploadVideoCover(coverFile) {
 
     for (let k = 0; k < 12; k++) {
       await new Promise((r) => setTimeout(r, 500));
-      inputReady = await page.evaluate(() => !!document.querySelector('input[aria-label="上传封面图片"]'));
+      // If new cover editor reports video load failure, click official 「回退到旧版」 fallback
+      const legacyBtn = await page.evaluate(() => {
+        const fb = Array.from(document.querySelectorAll('a, button, span, div')).find(
+          (el) => el.childElementCount <= 1 && (el.innerText || '').trim().includes('回退到旧版') && el.getBoundingClientRect().height > 0,
+        );
+        if (!fb) return null;
+        const r = fb.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      });
+      if (legacyBtn) {
+        await human.clickBox(legacyBtn, { kind: 'button' });
+        await human.pause(700, 1100, '回退旧版封面编辑器');
+      }
+      inputReady = await page.evaluate(() =>
+        Boolean(document.querySelector('input[aria-label="上传封面图片"], .main-cover-editor-modal input[type="file"][accept*="image"]')),
+      );
       if (inputReady) break;
     }
     if (inputReady) break;
@@ -250,10 +293,52 @@ async function uploadVideoCover(coverFile) {
 
   await human.attachFiles({
     files: coverFile,
-    readOnlyInputSelectors: ['input[aria-label="上传封面图片"]'],
+    readOnlyInputSelectors: [
+      'input[aria-label="上传封面图片"]',
+      '.main-cover-editor-modal input[type="file"][accept*="image"]',
+    ],
     step: 'xhs_upload_cover',
   });
   console.log('[xhs] 已注入封面图，等待上传与完成按钮解锁...');
+
+  // If explicit --cover-crop (e.g. 3:4 or 4:3) was requested, switch left 裁剪 tab -> target ratio
+  // so landscape videos using 3:4 vertical covers (or vice versa) are never mis-cropped!
+  if (coverCrop && /^(3:4|4:3|1:1|原图)$/.test(coverCrop.replace(/[：]/g, ':'))) {
+    const normRatio = coverCrop.replace(/[：]/g, ':');
+    await human.pause(1200, 1800, '等待视频封面裁剪工具');
+    const cropTab = await human.clickWithScroll(
+      () =>
+        page.evaluate(() => {
+          const modal = document.querySelector('.main-cover-editor-modal, .d-modal');
+          if (!modal) return null;
+          const el = Array.from(modal.querySelectorAll('div, span, button')).find(
+            (n) => n.childElementCount <= 1 && (n.innerText || '').trim() === '裁剪' && n.getBoundingClientRect().height > 0,
+          );
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.left, y: r.top, width: r.width, height: r.height };
+        }),
+      { kind: 'button', step: 'xhs_video_cover_crop_tab' },
+    );
+    if (cropTab.ok) {
+      await human.pause(450, 750);
+      await human.clickWithScroll(
+        () =>
+          page.evaluate((want) => {
+            const modal = document.querySelector('.main-cover-editor-modal, .d-modal');
+            if (!modal) return null;
+            const btn = Array.from(modal.querySelectorAll('div, span, button')).find(
+              (n) => n.childElementCount <= 1 && (n.innerText || '').replace(/[：]/g, ':').trim() === want && n.getBoundingClientRect().height > 0,
+            );
+            if (!btn) return null;
+            const r = btn.getBoundingClientRect();
+            return { x: r.left, y: r.top, width: r.width, height: r.height };
+          }, normRatio),
+        { kind: 'button', step: 'xhs_video_cover_pick_ratio' },
+      );
+      await human.pause(450, 750, `选定视频封面裁剪比例 ${normRatio}`);
+    }
+  }
 
   let enabled = false;
   for (let i = 0; i < 30; i++) {
@@ -433,16 +518,22 @@ async function waitTopicSuggestion(keyword, { tries = 15 } = {}) {
 
     let best = null;
     let bestScore = 0;
+    const allowActivityTags = Boolean(job.activity);
     for (const item of candidates) {
       const clean = cleanSuggestLabel(item.text);
       if (!clean) continue;
       let score = scoreCandidateMatch(clean, [keyword]);
-      if (score === 0) {
+      if (score === 0 && i >= 6) {
         const kwLower = keyword.toLowerCase();
         const cLower = clean.toLowerCase();
         if (kwLower.length >= 2 && cLower.includes(kwLower.slice(0, Math.min(4, kwLower.length)))) {
           score = 220;
         }
+      }
+      // Avoid activity/campaign tagged suggestions unless caller explicitly requested --activity
+      const isActivityItem = /活动|参与|有奖|打卡|征集/.test(item.text);
+      if (isActivityItem && !allowActivityTags && score > 0) {
+        score = Math.max(10, score - 260);
       }
       if (item.isSelected && score > 0) score += 20;
       if (score > bestScore) {
@@ -450,7 +541,7 @@ async function waitTopicSuggestion(keyword, { tries = 15 } = {}) {
         best = { ...item, clean, score };
       }
     }
-    if (best) return best;
+    if (best && (bestScore >= 700 || i >= 4)) return best;
   }
   return null;
 }
@@ -477,6 +568,15 @@ async function fillTopics(topics) {
     console.log(`topic #${kw}`);
     const beforeCount = await countTiptapTopics();
     await focusEditorEnd();
+    // Prevent gluing right after previous [话题]# entity (which blocks the tippy suggestion panel)
+    const needSpace = await page.evaluate(() => {
+      const txt = document.querySelector('.tiptap.ProseMirror')?.innerText || '';
+      return txt.trim().length > 0 && !/[\s\u00a0]$/.test(txt.replace(/\n$/, ''));
+    });
+    if (needSpace) {
+      await human.pressKey('Space');
+      await human.pause(120, 220);
+    }
     await clickTopicButton();
     await human.pause(280, 520, '点话题后');
     await human.insertText(kw);
@@ -539,6 +639,55 @@ async function fillTopics(topics) {
     }),
   );
   console.log('tiptap-topic:', topicNames.length, 'of', topics.length, topicNames);
+}
+
+/**
+ * Unlink any platform auto-attached 「关联活动」 cards triggered by topic selection when
+ * caller disabled auto-hotspot (`--no-auto-hotspot`) and did not specify `--activity`.
+ */
+async function unlinkAutoAttachedActivities() {
+  if (autoHotspot || job.activity) return [];
+  const unlinked = [];
+  for (let guard = 0; guard < 5; guard++) {
+    const getUnlinkBox = () =>
+      page.evaluate(() => {
+        const heading = Array.from(document.querySelectorAll('div, span, p, h2, h3, h4, label')).find(
+          (el) => el.childElementCount === 0 && (el.innerText || '').trim() === '关联活动' && el.getBoundingClientRect().height > 0,
+        );
+        let scope = null;
+        if (heading) {
+          let cur = heading.parentElement;
+          for (let i = 0; i < 6 && cur; i++) {
+            const r = cur.getBoundingClientRect();
+            const txt = cur.innerText || '';
+            if (r.height >= 60 && r.height <= 560 && !txt.includes('商业组件') && !txt.includes('定时发布')) {
+              scope = cur;
+            }
+            cur = cur.parentElement;
+          }
+        }
+        const root = scope || document;
+        const btns = Array.from(root.querySelectorAll('button, a, span, div')).filter((el) => {
+          if (el.childElementCount > 1) return false;
+          const t = (el.innerText || '').trim();
+          if (t !== '取消关联') return false;
+          const r = el.getBoundingClientRect();
+          return r.width >= 12 && r.height >= 8 && r.height <= 64;
+        });
+        const leaf = btns.find((el) => !btns.some((o) => o !== el && el.contains(o)));
+        if (!leaf) return null;
+        const r = leaf.getBoundingClientRect();
+        return { x: r.left, y: r.top, width: r.width, height: r.height };
+      });
+    const res = await human.clickWithScroll(getUnlinkBox, { kind: 'button', step: 'xhs_unlink_auto_activity' });
+    if (!res.ok) break;
+    unlinked.push('unlinked');
+    await human.pause(450, 750, '取消自动关联活动');
+  }
+  if (unlinked.length) {
+    console.log(`[xhs] 已解除 ${unlinked.length} 个话题触发的自动「关联活动」`);
+  }
+  return unlinked;
 }
 
 async function readOriginalOn() {
@@ -1084,6 +1233,20 @@ try {
     throw new Error('NEED_LOGIN_XHS');
   }
 
+  // Guard against XHS 100-item local draft box quota before uploading media
+  const draftQuota = await page
+    .evaluate(() => {
+      const m = (document.body?.innerText || '').match(/草稿箱\s*\((\d+)\)/);
+      return m ? Number(m[1]) : -1;
+    })
+    .catch(() => -1);
+  if (draftQuota >= 100) {
+    console.warn(`[xhs] 小红书本地草稿箱已满 (${draftQuota}/100)，需用户先清理旧草稿`);
+    handoffForUser = true;
+    telemetry.emitReport({ status: 'draft_quota_full', url: cur, draftBackedUp: false, resultFile: job.resultFile });
+    throw new Error('XHS_DRAFT_QUOTA_FULL');
+  }
+
   if (isVideoMode) {
     await uploadVideoAndWait(videoPath);
     if (coverPath && fs.existsSync(coverPath.replace(/\//g, path.sep))) {
@@ -1178,6 +1341,7 @@ try {
 
   await fillTopics(topicsList);
   await human.pause(750, 1400, '话题后');
+  await unlinkAutoAttachedActivities();
 
   await enableOriginalDeclaration();
   await human.pause(750, 1400, '原创声明后');
@@ -1204,9 +1368,9 @@ try {
   await human.pause(450, 750);
   await safeShot(page, path.join(shotDir, 'xhs_before_draft.png'));
 
-  // Step A: Save draft via humanized click on 「暂存离开」
+  // Step A: Save draft via humanized click on 「暂存离开」 (plus closed shadow DOM <xhs-publish-btn> fallback)
   await human.pause(1800, 3200, '点暂存前');
-  const clickSave = await human.clickWithScroll(
+  let clickSave = await human.clickWithScroll(
     () =>
       page.evaluate(() => {
         const el = document.querySelector('xhs-publish-btn');
@@ -1240,6 +1404,14 @@ try {
         }),
     },
   );
+  if (!clickSave.ok && typeof page.click === 'function') {
+    try {
+      await page.click('loc=role:button[name="暂存离开"]', { timeout: 5000 });
+      clickSave = { ok: true, via: 'role_locator_closed_shadow' };
+    } catch {
+      /* ignore */
+    }
+  }
   console.log('保存点击:', JSON.stringify(clickSave));
 
   let savedOk = false;
@@ -1273,6 +1445,10 @@ try {
   // Step B (mode=ready): Reopen the saved draft into the publish edit tab and keep open!
   if (mode === 'ready') {
     const reopened = await reopenXhsDraftForReady(rawTitle);
+    if (reopened) {
+      await muteAndPauseMedia(page);
+      await dismissPopups();
+    }
     if (reopened && schedule) {
       await applyXhsSchedule(schedule);
     }

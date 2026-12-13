@@ -2,7 +2,7 @@
 
 ```yaml
 id: weixin_channels
-capabilities: [video_mp4]
+capabilities: [video_mp4, image_carousel]
 via: ego
 default_mode: ready
 allowed_modes: [ready, draft, submit]
@@ -13,8 +13,10 @@ allowed_modes: [ready, draft, submit]
 | field | required | notes |
 |---|---|---|
 | profileId | yes | ego profile |
-| video | yes | absolute path to **usable** mp4（正式成片；过短/残片可能上传后仍无法保存草稿） |
-| title | yes | short title |
+| video | conditional | absolute path to **usable** mp4（视频模式必填；与 `images` 二选一） |
+| images | conditional | comma-separated absolute image paths（原生图文模式 `finderNewLifeCreate`，1–18 张，走 `waitForFileChooser` + `.ant-upload-drag-container`） |
+| title | yes | short title（视频模式 ≤16 字；图文模式独立标题 ≤22 字） |
+| music | no | 图文模式背景音乐（`none` 选「不添加音乐」避免系统随机乱配，或传纯音乐搜索词并点击行右侧「选择」） |
 | cover / cover-vertical / cover-horizontal | no | 自定义封面（支持「个人主页卡片 3:4」+「分享卡片 4:3」双槽位；单传 `--cover` 按图片宽高自动匹配） |
 | body | no | description（未传则回退为 `title`） |
 | topics | no | topic/hashtag list（优先点选 `#话题` 下拉热词；无下拉时敲空格 `Space` 生成真实可点击蓝色 `<span class="hl topic">` 标签） |

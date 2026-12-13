@@ -33,6 +33,7 @@ import {
   inspectBilibiliCoverStateInDom,
   selectBilibiliPartition,
 } from '../lib/bilibili_form.mjs';
+import { muteAndPauseMedia } from '../lib/media_hygiene.mjs';
 
 function ensureCoverFile(videoFile, explicitCover) {
   if (explicitCover && fs.existsSync(explicitCover.replace(/\//g, path.sep))) {
@@ -482,6 +483,31 @@ async function applyBilibiliSchedule(page, human, sched) {
       );
       if (dateClicked.ok) {
         await human.pause(550, 900, '打开日期面板');
+        // Step months if target year/month is ahead of current calendar header (Bilibili allows up to 15 days)
+        for (let hop = 0; hop < 2; hop++) {
+          const headerInfo = await page.evaluate(() => {
+            const panel =
+              document.querySelector('.d-time-container .date-picker-date-wrp .date-picker-panel') ||
+              document.querySelector('.date-picker-container');
+            const text = (panel?.innerText || '').slice(0, 80);
+            const nextBtn = Array.from(panel?.querySelectorAll('i, button, span') || [])
+              .filter((el) => /next|right|arrow/i.test(String(el.className || '')) && el.getBoundingClientRect().width > 0)
+              .slice(-1)[0];
+            const nr = nextBtn ? nextBtn.getBoundingClientRect() : null;
+            return {
+              text,
+              nextBox: nr && nr.width > 0 ? { x: nr.left, y: nr.top, width: nr.width, height: nr.height } : null,
+            };
+          });
+          const m1 = `${sched.month}月`;
+          const m2 = `${String(sched.month).padStart(2, '0')}月`;
+          if (headerInfo.text.includes(String(sched.year)) && (headerInfo.text.includes(m1) || headerInfo.text.includes(m2))) {
+            break;
+          }
+          if (!headerInfo.nextBox) break;
+          await human.clickBox(headerInfo.nextBox, { kind: 'button' });
+          await human.pause(350, 550);
+        }
         await human.clickWithScroll(
           () =>
             page.evaluate((targetDay) => {
@@ -492,12 +518,13 @@ async function applyBilibiliSchedule(page, human, sched) {
                 cells.find(
                   (c) =>
                     (c.innerText || '').trim() === String(targetDay) &&
-                    !c.className.includes('disabled') &&
-                    !c.className.includes('prev') &&
-                    !c.className.includes('next'),
+                    !/disabled|prev|next|other|gray/i.test(`${c.className || ''} ${c.parentElement?.className || ''}`),
                 ) ||
                 Array.from(document.querySelectorAll('.date-picker-container *')).find(
-                  (c) => c.children.length === 0 && (c.innerText || '').trim() === String(targetDay) && !c.className.includes('disabled'),
+                  (c) =>
+                    c.children.length === 0 &&
+                    (c.innerText || '').trim() === String(targetDay) &&
+                    !/disabled|prev|next|other|gray/i.test(`${c.className || ''} ${c.parentElement?.className || ''}`),
                 );
               if (!hit) return null;
               const r = hit.getBoundingClientRect();
@@ -533,7 +560,9 @@ async function applyBilibiliSchedule(page, human, sched) {
             if (!hourCol) return null;
             const cr = hourCol.getBoundingClientRect();
             const hit = Array.from(hourCol.children).find(
-              (el) => (el.innerText || '').trim() === wantH || (el.innerText || '').trim() === String(Number(wantH)),
+              (el) =>
+                !String(el.className || '').includes('disabled') &&
+                ((el.innerText || '').trim() === wantH || (el.innerText || '').trim() === String(Number(wantH))),
             );
             if (!hit) return null;
             const r = hit.getBoundingClientRect();
@@ -559,7 +588,9 @@ async function applyBilibiliSchedule(page, human, sched) {
             if (!minCol) return null;
             const cr = minCol.getBoundingClientRect();
             const hit = Array.from(minCol.children).find(
-              (el) => (el.innerText || '').trim() === wantM || (el.innerText || '').trim() === String(Number(wantM)),
+              (el) =>
+                !String(el.className || '').includes('disabled') &&
+                ((el.innerText || '').trim() === wantM || (el.innerText || '').trim() === String(Number(wantM))),
             );
             if (!hit) return null;
             const r = hit.getBoundingClientRect();
@@ -817,6 +848,31 @@ try {
     throw new Error('NEED_LOGIN_BILIBILI');
   }
 
+  // Real session check via cross-subdomain nav API with credentials: "include" (catches "fake logged-in" -101 state before wasting upload!)
+  if (typeof page.fetch === 'function') {
+    const navCheck = await page
+      .fetch('https://api.bilibili.com/x/web-interface/nav', { credentials: 'include' })
+      .then((r) => {
+        try {
+          const j = JSON.parse(r.body || '{}');
+          return { checked: true, isLogin: Boolean(j?.data?.isLogin), code: j?.code ?? null, uname: j?.data?.uname || '' };
+        } catch {
+          return { checked: false, isLogin: true };
+        }
+      })
+      .catch(() => ({ checked: false, isLogin: true }));
+    if (navCheck.checked && !navCheck.isLogin) {
+      console.warn('[bili] B站登录会话已失效 (nav isLogin=false, code=' + navCheck.code + ')，阻止无效上传');
+      console.log('NEED_LOGIN_BILIBILI');
+      handoffForUser = true;
+      telemetry.emitReport({ status: 'need_login', url: curUrl, draftBackedUp: false, resultFile: job.resultFile });
+      throw new Error('NEED_LOGIN_BILIBILI');
+    }
+    if (navCheck.checked && navCheck.uname) {
+      console.log(`[bili] session verified: ${navCheck.uname}`);
+    }
+  }
+
   let formReady = false;
   let lastUploadFailReason = 'BILIBILI_UPLOAD_FORM_NOT_LOADED';
   const baseUploadTimeoutMs = Number(job.uploadTimeoutMs || process.env.BILIBILI_UPLOAD_TIMEOUT_MS || 600_000);
@@ -962,6 +1018,7 @@ try {
     }
   }
   if (!formReady) throw new Error(`BILIBILI_UPLOAD_FORM_NOT_LOADED: ${lastUploadFailReason}`);
+  await muteAndPauseMedia(page);
   await human.pause(3200, 5600, '表单就绪');
 
   // 1) Humanized title fill (no prototype value setter)
@@ -1125,6 +1182,23 @@ try {
       } else {
         await human.pause(1400, 2200, '等待封面制作弹窗');
 
+        // Dismiss optional 「智能生成封面」 guide ("不使用") if present
+        const skipSmart = await human.clickWithScroll(
+          () =>
+            page.evaluate(() => {
+              const btn = Array.from(document.querySelectorAll('button, div, span')).find((el) => {
+                if (el.childElementCount > 1) return false;
+                const r = el.getBoundingClientRect();
+                return (el.innerText || '').trim() === '不使用' && r.width > 24 && r.height > 16;
+              });
+              if (!btn) return null;
+              const r = btn.getBoundingClientRect();
+              return { x: r.left, y: r.top, width: r.width, height: r.height };
+            }),
+          { kind: 'button', step: 'bili_cover_skip_smart' },
+        );
+        if (skipSmart.ok) await human.pause(850, 1200, '跳过智能封面引导');
+
         // Poll briefly for 2026 `.cover-editor-panel-canvas` dual `<input type="file">` (4:3 + 16:9) to mount
         let canvasInputCount = 0;
         for (let m = 0; m < 6; m++) {
@@ -1135,11 +1209,49 @@ try {
           await human.pause(400, 600);
         }
 
+        const hasDistinctDualCovers = Boolean(cover4x3 && cover16x9 && cover4x3 !== cover16x9);
+        const hasSplitEditors = await page.evaluate(() => Boolean(document.querySelector('#editor_4_3') && document.querySelector('#editor_16_9'))).catch(() => false);
+
         if (canvasInputCount >= 2 && typeof page.locator === 'function') {
           await page.locator('.cover-editor-panel-canvas input[type="file"]').nth(0).setInputFiles(cover4x3);
           await human.pause(1600, 2500, '上传首页推荐封面(4:3)');
           await page.locator('.cover-editor-panel-canvas input[type="file"]').nth(1).setInputFiles(cover16x9);
           await human.pause(2000, 3000, '上传个人空间封面(16:9)');
+        } else if (hasSplitEditors && hasDistinctDualCovers) {
+          // Classic split editor with shared image input: strictly verify parentElement class token === "active"
+          const isEditorActive = (id) =>
+            page.evaluate((sel) => (document.querySelector(sel)?.parentElement?.className || '').split(/\s+/).includes('active'), id);
+          const activateEditor = async (id, stepName) => {
+            if (await isEditorActive(id)) return true;
+            await human.clickWithScroll(
+              () =>
+                page.evaluate((sel) => {
+                  const el = document.querySelector(sel);
+                  if (!el) return null;
+                  const r = el.getBoundingClientRect();
+                  return r.width > 10 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
+                }, id),
+              { kind: 'button', step: stepName },
+            );
+            await human.pause(450, 750);
+            return isEditorActive(id);
+          };
+          if (await activateEditor('#editor_4_3', 'bili_activate_4x3')) {
+            await human.attachFiles({
+              files: cover4x3,
+              readOnlyInputSelectors: ['.cover-editor input[type="file"][accept*="image"]', 'input[type="file"][accept*="image"]'],
+              step: 'bili_cover_4x3',
+            });
+            await human.pause(1800, 2600, '上传4:3封面');
+          }
+          if (await activateEditor('#editor_16_9', 'bili_activate_16x9')) {
+            await human.attachFiles({
+              files: cover16x9,
+              readOnlyInputSelectors: ['.cover-editor input[type="file"][accept*="image"]', 'input[type="file"][accept*="image"]'],
+              step: 'bili_cover_16x9',
+            });
+            await human.pause(1800, 2600, '上传16:9封面');
+          }
         } else if (canvasInputCount === 1) {
           await page.setInputFiles('.cover-editor-panel-canvas input[type="file"]', effectiveCover);
           await human.pause(2200, 3200, '上传封面');
@@ -1219,20 +1331,23 @@ try {
         );
         await human.pause(1500, 2400, '封面确认');
 
-        // Bilibili 2026 secondary prompt: 「检测到个人空间封面 (16:9) 未修改 — 是否将 4:3 改动同步到 16:9 → [确认同步]」
+        // Bilibili 2026 secondary prompt: 「检测到个人空间封面 (16:9) 未修改 — 是否将 4:3 改动同步到 16:9」
+        // When user provided TWO distinct covers (4:3 != 16:9), REFUSE sync (「不同步」) so 4:3 never overwrites 16:9!
+        // Only click 「确认同步」 when a single shared cover is used for both slots.
         const syncClicked = await human.clickWithScroll(
           () =>
-            page.evaluate(() => {
+            page.evaluate((refuseSync) => {
               const btn = Array.from(document.querySelectorAll('button, [role="button"], .bcc-button, div, span')).find((el) => {
                 const t = (el.innerText || '').replace(/\s+/g, '').trim();
                 const r = el.getBoundingClientRect();
-                return el.childElementCount <= 1 && /^(确认同步|同步并完成|确定同步)$/.test(t) && r.width > 40 && r.height > 20;
+                if (el.childElementCount > 1 || r.width <= 40 || r.height <= 20 || r.height >= 64) return false;
+                return refuseSync ? t.includes('不同步') : /^(确认同步|同步并完成|确定同步)$/.test(t);
               });
               if (!btn) return null;
               const r = btn.getBoundingClientRect();
               return { x: r.left, y: r.top, width: r.width, height: r.height };
-            }),
-          { kind: 'button', step: 'bili_cover_sync_confirm' },
+            }, hasDistinctDualCovers),
+          { kind: 'button', step: hasDistinctDualCovers ? 'bili_cover_refuse_sync' : 'bili_cover_sync_confirm' },
         );
         if (syncClicked.ok) {
           await human.pause(1800, 2600, '确认同步4:3与16:9双封面');
@@ -1469,6 +1584,9 @@ try {
     if (reopenRes.page && reopenRes.page !== page) {
       page = reopenRes.page;
       human = createHumanSession(page, { preset: job.humanPreset, telemetry, tag: 'bili' });
+    }
+    if (reopened) {
+      await muteAndPauseMedia(page);
     }
     if (reopened && schedule) {
       await applyBilibiliSchedule(page, human, schedule);

@@ -28,6 +28,7 @@ import {
   cleanSuggestLabel,
   scoreCandidateMatch,
   parseScheduleTime,
+  matchesScheduleTime,
   suppressNativeFileDialog,
   readImageDimensions,
   toChannelsShortTitle,
@@ -35,6 +36,7 @@ import {
 } from '../lib/ego_dom.mjs';
 import { declareChannelsAiGenerated } from '../lib/ai_declare.mjs';
 import { uploadChannelsCovers as runChannelsCoverUploads } from '../lib/channels_cover.mjs';
+import { gentleBringToFront, muteAndPauseMedia } from '../lib/media_hygiene.mjs';
 
 function existingFileOrNull(p) {
   if (!p) return null;
@@ -44,7 +46,10 @@ function existingFileOrNull(p) {
 
 const { job } = loadJob();
 const mode = job.mode || 'ready';
-const videoPath = abs(job.video);
+const videoPath = job.video ? abs(job.video) : null;
+const imagePaths = Array.isArray(job.images) ? job.images.map((p) => abs(p)).filter(Boolean) : [];
+const isImageMode = !videoPath && imagePaths.length > 0;
+const imageTitle = String(job.title || '').trim().slice(0, 22);
 const shortTitle = toChannelsShortTitle(job.shortTitle || job.title);
 const topics = normalizeTopics(job.topics);
 const postContent =
@@ -57,6 +62,7 @@ const autoHotspot = job.autoHotspot !== false;
 const hotspotKeywords = deriveHotspotKeywords(job);
 const shotDir = resolveShotDir(job);
 const schedule = parseScheduleTime(job.scheduleTime);
+const musicQuery = job.music !== undefined && job.music !== null ? String(job.music).trim() : '';
 
 // Resolve WeChat Channels dual covers: 个人主页卡片 (3:4 vertical) + 分享卡片 (4:3 horizontal)
 let coverVertical = existingFileOrNull(job.coverVertical);
@@ -74,7 +80,7 @@ if (singleCover && (!coverVertical || !coverHorizontal)) {
   }
 }
 
-if (!videoPath || !shortTitle) throw new Error('job 需要 video + title');
+if ((!videoPath && !isImageMode) || (!shortTitle && !imageTitle)) throw new Error('job 需要 (video 或 images[]) + title');
 
 const spaceCtx = await openPublishTab({
   spaceName: job.spaceName,
@@ -161,7 +167,9 @@ async function waitUploadDone(
   let ticks = 0;
   let settledTicks = 0;
   let lastReady = false;
+  let wakeups = 0;
   while (true) {
+    await muteAndPauseMedia(page);
     const st = await evalAllRoots(page, (roots) => {
       for (const { name, root } of roots) {
         if (name === 'document') continue;
@@ -221,6 +229,12 @@ async function waitUploadDone(
       if (ticks >= 3 && settledTicks >= 2) return st;
     } else {
       settledTicks = 0;
+      // Gentle wakeup when background tab stalls at readyState===0 (no video & not locked)
+      if (!st.uploading && st.videos === 0 && ticks > 0 && ticks % 8 === 0 && wakeups < 2) {
+        wakeups++;
+        await gentleBringToFront(page, 250);
+        await muteAndPauseMedia(page);
+      }
     }
     if (wd.expired) {
       throw new Error(
@@ -416,6 +430,29 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
     }
     await human.pause(700, 1100, '打开视频号发表时间弹窗');
 
+    // Step months forward if target year/month is ahead of displayed calendar header
+    for (let hop = 0; hop < 3; hop++) {
+      const hdInfo = await evalAllRoots(page, (roots) => {
+        for (const { name, root, offsetX, offsetY } of roots) {
+          if (name === 'document') continue;
+          const hd = root.querySelector('.post-time-wrap .weui-desktop-picker__panel__hd, .weui-desktop-picker__panel__hd');
+          const nextBtn = root.querySelector('.post-time-wrap .weui-desktop-btn__icon__right, .weui-desktop-btn__icon__right');
+          if (!hd) continue;
+          const nr = nextBtn ? nextBtn.getBoundingClientRect() : null;
+          return {
+            text: (hd.innerText || '').trim(),
+            nextBox: nr && nr.width > 0 ? { x: nr.left + (offsetX || 0), y: nr.top + (offsetY || 0), width: nr.width, height: nr.height } : null,
+          };
+        }
+        return null;
+      });
+      if (!hdInfo) break;
+      if (hdInfo.text.includes(`${sched.year}年`) && hdInfo.text.includes(`${sched.month}月`)) break;
+      if (!hdInfo.nextBox) break;
+      await human.clickBox(hdInfo.nextBox, { kind: 'button' });
+      await human.pause(350, 550);
+    }
+
     // Pick target day cell in calendar (skip `.weui-desktop-picker__faded` / `.weui-desktop-picker__disabled`)
     await human.clickWithScroll(
       () =>
@@ -429,7 +466,7 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
               const tds = Array.from(pop.querySelectorAll('td')).filter((td) => {
                 const a = td.querySelector('a') || td;
                 const cls = `${td.className || ''} ${a.className || ''}`;
-                if (/faded|disabled/.test(cls)) return false;
+                if (/faded|disabled|not-current/i.test(cls)) return false;
                 const r = td.getBoundingClientRect();
                 return r.width > 12 && (td.innerText || '').trim() === dayStr;
               });
@@ -446,7 +483,7 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
     );
     await human.pause(450, 750, '选定视频号定时日期');
 
-    // Fill editable `input[placeholder="请选择时间"]` (`HH:MM`) inside popup
+    // Fill editable `input[placeholder="请选择时间"]` (`HH:MM`) inside popup, with `<ol.weui-desktop-picker__time__panel>` wheel fallback
     const filledTime = await human.fillInput(
       () =>
         evalAllRoots(page, (roots) => {
@@ -467,6 +504,57 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
     if (filledTime.ok) {
       await human.pressKey('Enter');
       await human.pause(500, 850, '视频号定时时间输入完成');
+    }
+
+    // If `<ol class="weui-desktop-picker__time__panel">` wheel is open and time input did not adopt HH:MM, click hour/minute items
+    const curTimeVal = await evalAllRoots(page, (roots) => {
+      for (const { name, root } of roots) {
+        if (name === 'document') continue;
+        const inp = root.querySelector('input[placeholder="请选择时间"]');
+        if (inp) return (inp.value || '').trim();
+      }
+      return '';
+    });
+    if (curTimeVal !== sched.timeStr) {
+      const hh = String(sched.hour).padStart(2, '0');
+      const mm = String(sched.minute).padStart(2, '0');
+      for (const [colIdx, wantVal, stepName] of [
+        [0, hh, 'wxch_schedule_ol_hour'],
+        [1, mm, 'wxch_schedule_ol_minute'],
+      ]) {
+        await human.clickWithScroll(
+          () =>
+            evalAllRoots(
+              page,
+              (roots, { idx, want }) => {
+                for (const { name, root, offsetX, offsetY } of roots) {
+                  if (name === 'document') continue;
+                  const ols = Array.from(root.querySelectorAll('.post-time-wrap ol.weui-desktop-picker__time__panel, ol.weui-desktop-picker__time__panel'));
+                  const ol = ols[idx];
+                  if (!ol) continue;
+                  const or = ol.getBoundingClientRect();
+                  const li = Array.from(ol.querySelectorAll('li')).find(
+                    (x) => (x.innerText || '').trim() === want && !String(x.className || '').includes('disabled'),
+                  );
+                  if (!li) continue;
+                  const r = li.getBoundingClientRect();
+                  const clipped = r.top < or.top - 1 || r.bottom > or.bottom + 1;
+                  return {
+                    x: r.left + (offsetX || 0),
+                    y: r.top + (offsetY || 0),
+                    width: r.width,
+                    height: r.height,
+                    containerBox: clipped && or.width > 16 ? { x: or.left + (offsetX || 0), y: or.top + (offsetY || 0), width: or.width, height: or.height } : null,
+                  };
+                }
+                return null;
+              },
+              { idx: colIdx, want: wantVal },
+            ),
+          { kind: 'button', step: stepName },
+        );
+        await human.pause(300, 500);
+      }
     }
 
     // Click neutral label 「定时发表」 to close picker popup & commit value
@@ -496,7 +584,19 @@ async function applyChannelsScheduleOnReopenedPage(sched) {
       }
       return '';
     });
-    console.log('WXCH_SCHEDULE_SET:', finalVal || sched.dateTimeStr);
+    const check = matchesScheduleTime(finalVal, sched);
+    if (check.matched) {
+      console.log('WXCH_SCHEDULE_SET:', finalVal, '(verified=true)');
+    } else {
+      console.warn(`WXCH_SCHEDULE_MISMATCH: expected="${sched.dateTimeStr}" actual="${finalVal || '<empty>'}"`);
+      telemetry.recordFallback({
+        code: 'SCHEDULE_VERIFY_MISMATCH',
+        severity: 'high',
+        step: 'wxch_schedule_verify',
+        message: `微信视频号定时发表读回值不匹配：期望 "${sched.dateTimeStr}"，实际 "${finalVal || '<empty>'}"`,
+        recommendation: '请在保留打开的微信视频号编辑页中手动核对并修正定时时间后再发表',
+      });
+    }
   } catch (e) {
     console.warn('[wxch] 补填定时发表异常:', String(e?.message || e).slice(0, 120));
   }
@@ -623,9 +723,164 @@ async function reopenChannelsDraftForReady(before, needles, target, expectedBody
   return false;
 }
 
+async function uploadChannelsImages(files) {
+  // WeChat Channels native image mode (finderNewLifeCreate):
+  // Direct setInputFiles on ant-upload silently fails; MUST pair waitForFileChooser + click `.ant-upload-drag-container`!
+  for (let i = 0; i < 20; i++) {
+    const hasDrag = await evalAllRoots(page, (roots) =>
+      roots.some(({ root }) => Boolean(root.querySelector('.ant-upload-drag-container'))),
+    ).catch(() => false);
+    if (hasDrag) break;
+    await human.pause(600, 900);
+  }
+  const dragBox = await evalAllRoots(page, (roots) => {
+    for (const { name, root, offsetX, offsetY } of roots) {
+      if (name === 'document') continue;
+      const el = root.querySelector('.ant-upload-drag-container');
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width > 40 && r.height > 40) {
+        return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+      }
+    }
+    return null;
+  });
+  if (!dragBox) throw new Error('WEIXIN_CHANNELS_IMAGE_UPLOAD_ZONE_NOT_FOUND');
+
+  const chooserPromise = page.waitForFileChooser({ timeout: 12_000 });
+  await human.clickBox(dragBox, { kind: 'button' });
+  const chooser = await chooserPromise;
+  await chooser.setFiles(files);
+  console.log(`[wxch] 图文已选择 ${files.length} 张图片，等待渲染...`);
+
+  for (let i = 0; i < 30; i++) {
+    const loaded = await evalAllRoots(page, (roots) => {
+      for (const { name, root } of roots) {
+        if (name === 'document') continue;
+        const imgs = Array.from(root.querySelectorAll('img.slider-img, .image-list img, img')).filter(
+          (im) => im.complete && im.naturalWidth >= 100,
+        );
+        if (imgs.length > 0) return imgs.length;
+      }
+      return 0;
+    }).catch(() => 0);
+    if (loaded >= files.length) break;
+    await human.pause(1000, 1400);
+  }
+  await muteAndPauseMedia(page);
+}
+
+/**
+ * Configure WeChat Channels image-mode background music (`--music none` or search query).
+ * Note: clicking `.song-info` only previews audio; MUST click the row's 「选择」 button!
+ */
+async function configureChannelsImageMusic(query) {
+  if (!query) return;
+  const openBgm = await human.clickWithScroll(
+    () =>
+      evalAllRoots(page, (roots) => {
+        for (const { name, root, offsetX, offsetY } of roots) {
+          if (name === 'document') continue;
+          const wrap = root.querySelector('.bgm-form-content-wrap .link-display-wrap, .bgm-form-content-wrap');
+          if (!wrap) continue;
+          const r = wrap.getBoundingClientRect();
+          if (r.width > 30 && r.height > 18) {
+            return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+          }
+        }
+        return null;
+      }),
+    { kind: 'button', step: 'wxch_open_bgm' },
+  );
+  if (!openBgm.ok) return;
+  await human.pause(550, 900, '展开视频号配乐面板');
+
+  const wantNone = query.toLowerCase() === 'none' || query === '不添加音乐';
+  if (wantNone) {
+    await human.clickWithScroll(
+      () =>
+        evalAllRoots(page, (roots) => {
+          for (const { name, root, offsetX, offsetY } of roots) {
+            if (name === 'document') continue;
+            const opt = Array.from(root.querySelectorAll('.link-list-options div, .link-list-options li, div, span')).find(
+              (el) => el.childElementCount <= 1 && (el.innerText || '').trim() === '不添加音乐' && el.getBoundingClientRect().height > 12,
+            );
+            if (!opt) continue;
+            const r = opt.getBoundingClientRect();
+            return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+          }
+          return null;
+        }),
+      { kind: 'button', step: 'wxch_bgm_none' },
+    );
+    await human.pause(450, 750);
+    console.log('WXCH_IMAGE_MUSIC_SET: none');
+    return;
+  }
+
+  const filled = await human.fillInput(
+    () =>
+      evalAllRoots(page, (roots) => {
+        for (const { name, root, offsetX, offsetY } of roots) {
+          if (name === 'document') continue;
+          const inp = root.querySelector('.bgm-form-content-wrap input, .link-list-options input');
+          if (!inp) continue;
+          const r = inp.getBoundingClientRect();
+          if (r.width > 40 && r.height > 14) {
+            return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+          }
+        }
+        return null;
+      }),
+    query,
+    { clearFirst: true, step: 'wxch_bgm_search' },
+  );
+  if (!filled.ok) return;
+  await human.pressKey('Enter');
+  await human.pause(1500, 2200, `搜索视频号配乐 ${query}`);
+
+  const rowBox = await evalAllRoots(page, (roots) => {
+    for (const { name, root, offsetX, offsetY } of roots) {
+      if (name === 'document') continue;
+      const items = Array.from(root.querySelectorAll('.link-list-options .bgm-item, .link-list-options li, .link-list-options [class*="song"]')).filter(
+        (el) => el.getBoundingClientRect().height >= 28 && el.getBoundingClientRect().width > 120,
+      );
+      if (!items.length) continue;
+      const r = items[0].getBoundingClientRect();
+      return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+    }
+    return null;
+  });
+  if (rowBox) {
+    await human.moveTo(rowBox.x + rowBox.width * 0.5, rowBox.y + rowBox.height * 0.5);
+    await human.pause(400, 650);
+    const selectBtn = await evalAllRoots(page, (roots) => {
+      for (const { name, root, offsetX, offsetY } of roots) {
+        if (name === 'document') continue;
+        const btn = Array.from(root.querySelectorAll('.link-list-options button, .link-list-options span, .link-list-options div')).find(
+          (el) => el.childElementCount <= 1 && (el.innerText || '').trim() === '选择' && el.getBoundingClientRect().height > 12,
+        );
+        if (!btn) continue;
+        const r = btn.getBoundingClientRect();
+        return { x: r.left + (offsetX || 0), y: r.top + (offsetY || 0), width: r.width, height: r.height };
+      }
+      return null;
+    });
+    if (selectBtn) {
+      await human.clickBox(selectBtn, { kind: 'button' });
+      await human.pause(550, 900);
+      await muteAndPauseMedia(page);
+      console.log('WXCH_IMAGE_MUSIC_SET:', query);
+    }
+  }
+}
+
 try {
   const before = await inspectDraftList(page, 'weixin_channels');
-  await page.goto('https://channels.weixin.qq.com/platform/post/create', { waitUntil: 'load' }).catch(() => {});
+  const entryUrl = isImageMode
+    ? 'https://channels.weixin.qq.com/platform/post/finderNewLifeCreate'
+    : 'https://channels.weixin.qq.com/platform/post/create';
+  await page.goto(entryUrl, { waitUntil: 'load' }).catch(() => {});
   await suppressNativeFileDialog(page);
   await human.pause(3200, 5200, '创建页加载');
 
@@ -642,35 +897,42 @@ try {
     throw new Error('NEED_LOGIN_WEIXIN_CHANNELS');
   }
 
-  const how = await uploadVideo(videoPath);
-  console.log('upload via', how.via);
-  await waitUploadDone();
-  await human.pause(1800, 3400, '上传完成后');
+  if (isImageMode) {
+    await uploadChannelsImages(imagePaths);
+    await human.pause(1500, 2400, '图文上传完成后');
+  } else {
+    const how = await uploadVideo(videoPath);
+    console.log('upload via', how.via);
+    await waitUploadDone();
+    await muteAndPauseMedia(page);
+    await human.pause(1800, 3400, '上传完成后');
 
-  // 0.5) Optional custom covers (个人主页卡片 3:4 竖封面 + 分享卡片 4:3 横封面)
-  if (coverVertical || coverHorizontal) {
-    try {
-      await uploadChannelsCovers();
-    } catch (e) {
-      const msg = String(e?.message || e).slice(0, 120);
-      console.warn('[wxch] 自定义封面设置 note:', msg);
-      telemetry.recordFallback({
-        code: 'COVER_UPLOAD_SLOT_FAILED',
-        severity: 'medium',
-        step: 'wxch_cover_upload',
-        message: `微信视频号自定义封面设置发生异常：${msg}`,
-        recommendation: '请在保留打开的微信视频号编辑页中手动检查并补传封面',
-      });
+    // 0.5) Optional custom covers (个人主页卡片 3:4 竖封面 + 分享卡片 4:3 横封面)
+    if (coverVertical || coverHorizontal) {
+      try {
+        await uploadChannelsCovers();
+      } catch (e) {
+        const msg = String(e?.message || e).slice(0, 120);
+        console.warn('[wxch] 自定义封面设置 note:', msg);
+        telemetry.recordFallback({
+          code: 'COVER_UPLOAD_SLOT_FAILED',
+          severity: 'medium',
+          step: 'wxch_cover_upload',
+          message: `微信视频号自定义封面设置发生异常：${msg}`,
+          recommendation: '请在保留打开的微信视频号编辑页中手动检查并补传封面',
+        });
+      }
     }
   }
 
-  // 1) Short title (humanized fill, no prototype setter)
+  // 1) Title (video: short title <=16; image mode: graphic title <=22)
+  const titleToFill = isImageMode ? imageTitle : shortTitle;
   const titleFilled = await human.fillInput(
     () =>
       evalAllRoots(page, (roots) => {
         for (const { root, offsetX, offsetY } of roots) {
           const input = root.querySelector(
-            'input[placeholder="填写短标题有机会获得更多流量"], input[placeholder*="短标题"]',
+            'input[placeholder="填写短标题有机会获得更多流量"], input[placeholder*="短标题"], input[placeholder*="标题"]',
           );
           if (input) {
             const r = input.getBoundingClientRect();
@@ -681,11 +943,11 @@ try {
         }
         return null;
       }),
-    shortTitle,
-    { clearFirst: true, step: 'wxch_short_title' },
+    titleToFill,
+    { clearFirst: true, step: isImageMode ? 'wxch_image_title' : 'wxch_short_title' },
   );
-  if (!titleFilled.ok) throw new Error('WEIXIN_CHANNELS_NO_SHORT_TITLE_INPUT');
-  await human.pause(900, 1750, '短标题后');
+  if (!titleFilled.ok && !isImageMode) throw new Error('WEIXIN_CHANNELS_NO_SHORT_TITLE_INPUT');
+  await human.pause(900, 1750, '标题后');
 
   // 2) Description editor + topics
   const editorClicked = await human.clickWithScroll(
@@ -921,7 +1183,15 @@ try {
   // 4) Clear auto-detected location -> 「不显示位置」
   await clearChannelsLocation();
 
-  if (job.noOriginal !== true) {
+  if (isImageMode && musicQuery) {
+    try {
+      await configureChannelsImageMusic(musicQuery);
+    } catch (e) {
+      console.warn('[wxch] 图文配乐 note:', String(e?.message || e).slice(0, 120));
+    }
+  }
+
+  if (!isImageMode && job.noOriginal !== true) {
     await declareChannelsOriginal();
   }
 
@@ -1048,9 +1318,10 @@ try {
       await inspectDraftList(page, 'weixin_channels', { navigate: false, maxAttempts: 16 }).catch(() => null);
     }
     if (reopened) {
+      await muteAndPauseMedia(page);
       // WeChat Channels resets 「位置」, 「声明原创」, and 「视频标注」 (AI disclosure) when reopening a draft!
       await clearChannelsLocation();
-      if (job.noOriginal !== true) {
+      if (!isImageMode && job.noOriginal !== true) {
         await declareChannelsOriginal();
       }
       if (job.aiGenerated === true) {

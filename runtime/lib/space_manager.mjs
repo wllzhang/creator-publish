@@ -8,6 +8,12 @@
  * - On `handoffForUser: true` (login / CAPTCHA / 2FA), calls `task.handOff()` without `finish()`.
  */
 
+import {
+  isKeepaliveSpaceName,
+  restoreMediaPausedUnmuted,
+  spawnUnmutedPage,
+} from './media_hygiene.mjs';
+
 const emulatedFocusPages = new WeakSet();
 const emulatedViewportPages = new WeakMap();
 
@@ -252,6 +258,7 @@ export async function openPublishTab({
   platform = 'publish',
   emulateFocus = true,
   ensureViewport = true,
+  unmutedTab = false,
 } = {}) {
   const resolvedName = sanitizeSpaceName(spaceName || `cp-${platform}-${Date.now()}`);
   const spaces = typeof listTaskSpaces === 'function' ? await listTaskSpaces() : [];
@@ -263,6 +270,9 @@ export async function openPublishTab({
   }
   if (!entry && spaceName) {
     entry = spaces.find((s) => s.name === resolvedName) || null;
+  }
+  if (entry && isKeepaliveSpaceName(entry.name) && spaceId == null && !spaceName) {
+    entry = null;
   }
 
   let task;
@@ -301,9 +311,30 @@ export async function openPublishTab({
   let page;
   if (!reusedSpace) {
     // Brand-new space starts with managed Page `p1`.
-    page = task.page('p1');
+    const p1 = task.page('p1');
+    if (unmutedTab) {
+      const spawned = await spawnUnmutedPage(task, p1);
+      if (spawned && spawned !== p1) {
+        await p1.close?.().catch(() => {});
+        page = spawned;
+      } else {
+        page = p1;
+      }
+    } else {
+      page = p1;
+    }
   } else if (blankReusablePage) {
-    page = blankReusablePage;
+    if (unmutedTab) {
+      const spawned = await spawnUnmutedPage(task, blankReusablePage);
+      if (spawned && spawned !== blankReusablePage) {
+        await blankReusablePage.close?.().catch(() => {});
+        page = spawned;
+      } else {
+        page = blankReusablePage;
+      }
+    } else {
+      page = blankReusablePage;
+    }
   } else {
     page = await task.newPage();
   }
@@ -350,6 +381,9 @@ export async function finalizePublishTab({
   handoffForUser = false,
 } = {}) {
   if (page) {
+    if (keepCurrent && !handoffForUser) {
+      await restoreMediaPausedUnmuted(page);
+    }
     await disablePageFocusEmulation(page);
     await clearDesktopViewportOverride(page);
   }
